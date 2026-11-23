@@ -13,7 +13,7 @@ use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::SchedulingType;
 use datafusion::physical_plan::{
-    DisplayFormatType, ExecutionPlan, SendableRecordBatchStream, Statistics,
+    DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream, Statistics,
 };
 
 /// Query-scoped, immutable materialized data produced by Bloom transfer.
@@ -132,19 +132,79 @@ impl BloomCollection {
         self.generation
     }
 
-    /// Expose the handoff as an ordinary DataFusion source without changing
-    /// its partitioning or copying its owned batches again.
+    /// Expose the handoff as a DataFusion source backed by the retained Arrow buffers.
     pub(crate) fn into_exec(
         self: Arc<Self>,
         label: impl Into<String>,
+        properties: Option<Arc<PlanProperties>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let memory = MemorySourceConfig::try_new(&self.partitions, Arc::clone(&self.schema), None)?;
+        // Filtering and per-partition compaction preserve partition membership
+        // and ordering. Only accept properties from this materialization's
+        // actual scan plan with matching schema and partition count.
+        let properties = properties.filter(|properties| {
+            properties.output_partitioning().partition_count() == self.partitions.len()
+                && properties.equivalence_properties().schema() == &self.schema
+        });
+        let movable = properties.as_ref().is_none_or(|p| {
+            p.output_ordering().is_none()
+                && matches!(
+                    p.output_partitioning(),
+                    Partitioning::UnknownPartitioning(_) | Partitioning::RoundRobinBatch(_)
+                )
+        });
+        let balanced = movable.then(|| self.split_lone_partition()).flatten();
+        let memory = MemorySourceConfig::try_new(
+            balanced.as_deref().unwrap_or(&self.partitions),
+            Arc::clone(&self.schema),
+            None,
+        )?;
+        let properties = properties.filter(|_| balanced.is_none());
         let source = BloomCollectionSource {
             collection: self,
             memory,
+            properties,
             label: label.into(),
         };
         Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+    }
+
+    // An empty probe partition contributes no parallelism, even when the remaining
+    // few keys have high join fanout. Arrow slices share the collection's buffers.
+    fn split_lone_partition(&self) -> Option<Vec<Vec<RecordBatch>>> {
+        let count = self.partitions.len();
+        if count < 2 || self.row_count < count {
+            return None;
+        }
+        let mut populated = self
+            .partitions
+            .iter()
+            .filter(|p| p.iter().any(|b| b.num_rows() > 0));
+        let batches = populated.next()?;
+        if populated.next().is_some() {
+            return None;
+        }
+
+        let mut batches = batches.iter().filter(|batch| batch.num_rows() > 0);
+        let mut batch = batches.next()?;
+        let mut offset = 0;
+        let mut partitions = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut remaining =
+                self.row_count / count + usize::from(index < self.row_count % count);
+            let mut part = Vec::new();
+            while remaining > 0 {
+                if offset == batch.num_rows() {
+                    batch = batches.next()?;
+                    offset = 0;
+                }
+                let len = remaining.min(batch.num_rows() - offset);
+                part.push(batch.slice(offset, len));
+                remaining -= len;
+                offset += len;
+            }
+            partitions.push(part);
+        }
+        Some(partitions)
     }
 }
 
@@ -152,6 +212,7 @@ impl BloomCollection {
 pub(crate) struct BloomCollectionSource {
     collection: Arc<BloomCollection>,
     memory: MemorySourceConfig,
+    properties: Option<Arc<PlanProperties>>,
     label: String,
 }
 
@@ -203,11 +264,17 @@ impl DataSource for BloomCollectionSource {
     }
 
     fn output_partitioning(&self) -> Partitioning {
-        self.memory.output_partitioning()
+        self.properties.as_ref().map_or_else(
+            || self.memory.output_partitioning(),
+            |properties| properties.output_partitioning().clone(),
+        )
     }
 
     fn eq_properties(&self) -> EquivalenceProperties {
-        self.memory.eq_properties()
+        self.properties.as_ref().map_or_else(
+            || self.memory.eq_properties(),
+            |properties| properties.equivalence_properties().clone(),
+        )
     }
 
     fn scheduling_type(&self) -> SchedulingType {
@@ -222,6 +289,7 @@ impl DataSource for BloomCollectionSource {
         Some(Arc::new(Self {
             collection: Arc::clone(&self.collection),
             memory: self.memory.clone().with_limit(limit),
+            properties: self.properties.clone(),
             label: self.label.clone(),
         }))
     }

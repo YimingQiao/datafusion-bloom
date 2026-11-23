@@ -49,6 +49,7 @@ async fn membership_build_parallelizes_and_falls_back_under_memory_pressure() {
         row_count,
         generation: 0,
         reservation: None,
+        properties: None,
     });
     let keys = vec![vec![
         Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,

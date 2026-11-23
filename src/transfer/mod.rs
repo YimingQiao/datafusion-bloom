@@ -117,6 +117,9 @@ struct HandoffData {
     row_count: usize,
     generation: u64,
     reservation: Option<MemoryReservation>,
+    // FullRows preserves the actual scan plan's partition membership/order.
+    // Row-location handoffs have a separate reconstruction path.
+    properties: Option<Arc<PlanProperties>>,
 }
 
 /// Query-local result of committing a table as a transfer source.
@@ -140,6 +143,7 @@ impl TransferHandoff {
         input_row_hint: usize,
         filtered: bool,
         reservation: MemoryReservation,
+        properties: Arc<PlanProperties>,
     ) -> Self {
         let row_count = count_rows(&partitions);
         Self::FullRows(HandoffData {
@@ -148,6 +152,7 @@ impl TransferHandoff {
             row_count,
             generation: u64::from(filtered),
             reservation: Some(reservation),
+            properties: Some(properties),
         })
     }
 
@@ -166,6 +171,7 @@ impl TransferHandoff {
                 row_count,
                 generation: u64::from(filtered),
                 reservation: None,
+                properties: None,
             },
             original_columns,
             layout,
@@ -726,7 +732,7 @@ impl BloomTransferEngine {
                         &services.context,
                         Some(reservation),
                     )?;
-                    collection.into_exec(format!("table-{id}"))?
+                    collection.into_exec(format!("table-{id}"), data.properties)?
                 }
                 TransferHandoff::RowLocations { data, layout, .. } => {
                     // The transfer handoff is the materialized table-operator
