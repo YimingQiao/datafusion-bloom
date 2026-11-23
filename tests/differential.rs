@@ -112,12 +112,56 @@ async fn randomized_nullable_composite_joins_match_datafusion() -> Result<()> {
         register(&bloom, "table_b", b)?;
         register(&bloom, "table_c", c)?;
 
-        let expected = baseline.sql(QUERY).await?.collect().await?;
-        let actual = bloom.sql(QUERY).await?.collect().await?;
+        for sql in [
+            QUERY,
+            "SELECT s.k2, c.payload FROM
+             (SELECT a.k2, a.k1 FROM table_a a LEFT SEMI JOIN table_b b
+              ON a.k1 = b.k1 AND a.payload < b.payload) s
+             JOIN table_c c ON s.k2 = c.k2 WHERE c.payload < 3020",
+            "SELECT s.k2, c.payload FROM
+             (SELECT b.k2, b.k1 FROM table_a a RIGHT SEMI JOIN table_b b
+              ON a.k1 = b.k1 AND a.payload < b.payload) s
+             JOIN table_c c ON s.k2 = c.k2 WHERE c.payload < 3020",
+            "SELECT a.payload AS ap, b.payload AS bp FROM table_a a JOIN table_b b
+             ON a.k1 IS NOT DISTINCT FROM b.k1 WHERE a.payload < 1030",
+        ] {
+            let expected = baseline.sql(sql).await?.collect().await?;
+            let actual = bloom.sql(sql).await?.collect().await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "differential failure for seed {seed}: {sql}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_respects_ordered_offset_above_join() -> Result<()> {
+    let keys = (1..=16).collect::<Vec<i64>>();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(keys.clone())),
+            Arc::new(StringArray::from(vec!["x"; keys.len()])),
+            Arc::new(Int64Array::from(keys)),
+        ],
+    )?;
+    let sql = "SELECT t.k1 FROM (
+        SELECT a.k1 FROM table_a a JOIN table_b b ON a.k1 = b.k1
+        ORDER BY a.k1 OFFSET 1
+    ) t JOIN table_c c ON c.k1 = t.k1 WHERE c.payload = 2";
+    for bloom in [false, true] {
+        let ctx = context(bloom)?;
+        for name in ["table_a", "table_b", "table_c"] {
+            register(&ctx, name, vec![vec![batch.clone()]])?;
+        }
+        let rows = ctx.sql(sql).await?.collect().await?;
         assert_eq!(
-            batches_to_sort_string(&actual),
-            batches_to_sort_string(&expected),
-            "differential failure for seed {seed}"
+            rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            1,
+            "bloom={bloom}"
         );
     }
     Ok(())
