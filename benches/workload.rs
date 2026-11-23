@@ -139,7 +139,7 @@ impl Options {
         let mut scale_factor = 10;
         let mut threads = 1;
         let mut batch_size = None;
-        let mut excitation_threshold = 1.0;
+        let mut excitation_threshold = BloomConfig::default().excitation_threshold;
         let mut warmups = 1;
         let mut runs = 5;
         let mut show_plan = false;
