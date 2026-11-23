@@ -265,6 +265,37 @@ pub(super) async fn build_transfer_filters(
             .max(1),
     );
 
+    // Large filters can exceed the worker-local replication budget. Share
+    // their sectors while inserting and publish only after every worker joins.
+    if worker_count == 1
+        && max_workers > 1
+        && filters
+            .iter()
+            .all(TransferBloomFilter::supports_shared_build)
+    {
+        let shared: Vec<_> = filters.into_iter().map(Arc::new).collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for group in membership_work_groups(source.partitions(), max_workers) {
+            let filters = shared.clone();
+            let keys = Arc::clone(&keys);
+            let random = random_state.clone();
+            tasks.spawn(async move {
+                for batch in group {
+                    for (spec, filter) in keys.iter().zip(&filters) {
+                        for hash in evaluate_hashes(&batch, spec, &random)? {
+                            filter.insert_shared_sector(hash);
+                        }
+                    }
+                }
+                Ok::<_, DataFusionError>(())
+            });
+        }
+        let workers = tasks.len();
+        while let Some(result) = tasks.join_next().await {
+            result.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+        }
+        return Ok((shared, workers));
+    }
     if worker_count == 1 {
         insert_membership_rows(
             source.partitions().iter().flatten(),
