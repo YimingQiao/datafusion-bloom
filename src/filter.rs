@@ -34,6 +34,16 @@ enum FilterStorage {
 }
 
 impl TransferBloomFilter {
+    /// Count an exact one-word domain without scanning a larger filter.
+    pub(crate) fn compact_integer_ndv(&self) -> Option<usize> {
+        match &self.storage {
+            FilterStorage::DenseInteger { words, .. } if words.len() == 1 => {
+                Some(words[0].count_ones() as usize)
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_capacity(expected_items: usize, false_positive_rate: f64) -> Self {
         let (bit_count, probes) = bloom_shape(expected_items, false_positive_rate);
