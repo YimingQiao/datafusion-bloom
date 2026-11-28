@@ -158,7 +158,7 @@ pub(super) fn compact_handoff(
 /// Keep at most the strongest known lineage restriction for a given key
 /// vector. Replacing an applied restriction reopens the handoff for compaction.
 pub(super) fn install_cascade_filter(runtime: &mut TableRuntime, incoming: CascadeFilter) -> bool {
-    for existing in &mut runtime.pending_filters {
+    for (index, existing) in runtime.pending_filters.iter_mut().enumerate() {
         if key_signature(&existing.keys) != key_signature(&incoming.keys) {
             continue;
         }
@@ -167,10 +167,8 @@ pub(super) fn install_cascade_filter(runtime: &mut TableRuntime, incoming: Casca
         }
         if existing.lineage.is_subset_of(&incoming.lineage) {
             *existing = incoming;
-            // Replacing an already-applied filter adds a stronger pending step.
-            runtime.applied_filter_count = runtime
-                .applied_filter_count
-                .min(runtime.pending_filters.len().saturating_sub(1));
+            // The applied prefix ends before the first changed filter.
+            runtime.applied_filter_count = runtime.applied_filter_count.min(index);
             return true;
         }
     }
