@@ -3,6 +3,123 @@ use super::{Arc, ExecutionPlan, Result, estimated_rows};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 
+/// Distribute batches after operators that can amplify or filter probe rows.
+/// Retain hash/key partitioning, ordering, and existing probe exchanges.
+pub(crate) fn balance_join_probes(
+    root: Arc<dyn ExecutionPlan>,
+    max_build_bytes: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use crate::collection::BloomCollectionSource;
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::logical_expr::JoinType;
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning};
+
+    Ok(root
+        .transform_up(|plan| {
+            if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+                let probe = join.right();
+                if *join.partition_mode() == PartitionMode::CollectLeft
+                    && join.fetch().is_none()
+                    && probe.output_ordering().is_none()
+                    && (probe.downcast_ref::<HashJoinExec>().is_some()
+                        || probe.downcast_ref::<super::FilterExec>().is_some())
+                    && let Partitioning::UnknownPartitioning(n) | Partitioning::RoundRobinBatch(n) =
+                        probe.output_partitioning()
+                    && *n > 1
+                {
+                    let exchange = RepartitionExec::try_new(
+                        Arc::clone(probe),
+                        Partitioning::RoundRobinBatch(*n),
+                    )?;
+                    // Keep the build input and its dynamic filter connected to its consumers.
+                    let children = vec![Arc::clone(join.left()), Arc::new(exchange)];
+                    return Ok(Transformed::yes(super::replace_children_if_necessary(
+                        plan, children,
+                    )?));
+                }
+                return Ok(Transformed::no(plan));
+            }
+
+            // A count-only join may also swap its newly materialized small input
+            // to the build side. Balance the new probe as part of that swap.
+            let Some(agg) = plan.downcast_ref::<AggregateExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            if agg.mode() != &AggregateMode::Partial
+                || !agg.group_expr().is_empty()
+                || agg
+                    .aggr_expr()
+                    .iter()
+                    .any(|expr| expr.fun().name() != "count")
+                || agg.required_input_ordering()[0].is_some()
+            {
+                return Ok(Transformed::no(plan));
+            }
+            let Some(join) = agg.input().downcast_ref::<HashJoinExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            if join.join_type() != &JoinType::Inner
+                || *join.partition_mode() != PartitionMode::CollectLeft
+                || !join.schema().fields().is_empty()
+                || join.filter().is_some()
+                || join.fetch().is_some()
+            {
+                return Ok(Transformed::no(plan));
+            }
+            let (Some(build), Some(scan)) = (
+                join.left().downcast_ref::<CoalescePartitionsExec>(),
+                join.right().downcast_ref::<DataSourceExec>(),
+            ) else {
+                return Ok(Transformed::no(plan));
+            };
+            let probe = build.input();
+            let partitions = join.right().output_partitioning().partition_count();
+            if build.fetch().is_some()
+                || probe.downcast_ref::<HashJoinExec>().is_none()
+                || partitions < 2
+                || probe.output_partitioning().partition_count() != partitions
+                || scan
+                    .data_source()
+                    .downcast_ref::<BloomCollectionSource>()
+                    .is_none()
+            {
+                return Ok(Transformed::no(plan));
+            }
+            let bytes = scan
+                .data_source()
+                .partition_statistics(None)?
+                .total_byte_size;
+            if bytes.is_exact() != Some(true)
+                || bytes.get_value().is_none_or(|n| *n > max_build_bytes)
+            {
+                return Ok(Transformed::no(plan));
+            }
+
+            // CollectLeft requires one build partition. Preserve the number of probe
+            // partitions consumed by the partial aggregate, distributing whole batches.
+            let balanced = RepartitionExec::try_new(
+                Arc::clone(probe),
+                Partitioning::RoundRobinBatch(partitions),
+            )?;
+            let small = CoalescePartitionsExec::new(Arc::clone(join.right()));
+            let swapped = join
+                .builder()
+                .reset_state()
+                .with_new_children(vec![Arc::new(balanced), Arc::new(small)])?
+                .recompute_properties()
+                .build()?
+                .swap_inputs(PartitionMode::CollectLeft)?;
+            Ok(Transformed::yes(super::replace_children_if_necessary(
+                plan,
+                vec![swapped],
+            )?))
+        })?
+        .data)
+}
+
 fn contains_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>()
         .is_some()

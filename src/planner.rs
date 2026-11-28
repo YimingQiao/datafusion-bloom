@@ -115,12 +115,12 @@ impl QueryPlanner for BloomQueryPlanner {
                 if self.config.log_transfer_steps {
                     eprintln!("[Bloom] fallback=native reason={error}");
                 }
-                (formal_plan, false)
+                return Ok(formal_plan);
             }
             Err(error) => return Err(error),
         };
 
-        if join_changed {
+        let finalized = if join_changed {
             // Restore required distributions and dynamic filters on the new tree.
             let rules = session_state
                 .physical_optimizers()
@@ -136,6 +136,14 @@ impl QueryPlanner for BloomQueryPlanner {
             default_planner.optimize_physical_plan(rewritten, session_state, |_, _| {})
         } else {
             Ok(rewritten)
-        }
+        }?;
+        crate::transfer::balance_join_probes(
+            finalized,
+            session_state
+                .config()
+                .options()
+                .optimizer
+                .hash_join_single_partition_threshold,
+        )
     }
 }
