@@ -17,6 +17,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 #[derive(Debug)]
 pub(crate) struct TransferBloomFilter {
     storage: FilterStorage,
+    pub(crate) component_constants: Vec<(usize, i128)>,
     _reservation: Option<MemoryReservation>,
 }
 
@@ -84,6 +85,7 @@ impl TransferBloomFilter {
         let reservation = reserve_filter_bytes(capacity * size_of::<u64>(), context)?;
         Ok(Self {
             storage: FilterStorage::SmallFingerprints(vec![0; capacity].into_boxed_slice()),
+            component_constants: Vec::new(),
             _reservation: Some(reservation),
         })
     }
@@ -108,6 +110,7 @@ impl TransferBloomFilter {
                 probes,
                 is_empty: true,
             },
+            component_constants: Vec::new(),
             _reservation: None,
         }
     }
@@ -134,6 +137,7 @@ impl TransferBloomFilter {
                         .map(|_| SectorWord(AtomicU32::new(0)))
                         .collect(),
                 ),
+                component_constants: Vec::new(),
                 _reservation: Some(reservation),
             });
         }
@@ -144,6 +148,7 @@ impl TransferBloomFilter {
                 probes,
                 is_empty: true,
             },
+            component_constants: Vec::new(),
             _reservation: Some(reservation),
         })
     }
@@ -162,6 +167,7 @@ impl TransferBloomFilter {
                 minimum,
                 maximum,
             },
+            component_constants: Vec::new(),
             _reservation: None,
         })
     }
@@ -195,6 +201,7 @@ impl TransferBloomFilter {
                 minimum,
                 maximum,
             },
+            component_constants: Vec::new(),
             _reservation: Some(reservation),
         }))
     }
@@ -481,6 +488,7 @@ mod tests {
     fn compact_fingerprint_probe_wraps_and_accepts_duplicate_and_zero_keys() {
         let mut f = TransferBloomFilter {
             storage: super::FilterStorage::SmallFingerprints(vec![0; 4096].into_boxed_slice()),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         for i in 0..2048u64 {
@@ -505,6 +513,7 @@ mod tests {
                     .map(|_| SectorWord(AtomicU32::new(0)))
                     .collect(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         let mut a = make();
@@ -536,12 +545,14 @@ mod tests {
             storage: FilterStorage::Sector(
                 (0..1024).map(|_| SectorWord(AtomicU32::new(0))).collect(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         let mut serial = TransferBloomFilter {
             storage: FilterStorage::Sector(
                 (0..1024).map(|_| SectorWord(AtomicU32::new(0))).collect(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         let hash = |i: u64| i.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);

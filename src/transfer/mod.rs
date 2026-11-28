@@ -473,7 +473,7 @@ impl BloomTransferEngine {
                     "missing Bloom materialization for filter source {source}"
                 ))
             })?;
-            let (built, membership_workers) = build_transfer_filters(
+            let (mut built, membership_workers) = build_transfer_filters(
                 handoff,
                 &build_specs,
                 &random_state,
@@ -481,6 +481,37 @@ impl BloomTransferEngine {
                 handoff_services.context.as_ref(),
             )
             .await?;
+            // A single-key send from the same materialized rows may already
+            // prove that one component of a composite key is constant.
+            let constants: HashMap<_, _> = build_specs
+                .iter()
+                .zip(&built)
+                .filter_map(|(keys, filter)| {
+                    let [key] = keys.as_slice() else {
+                        return None;
+                    };
+                    let col = key.downcast_ref::<Column>()?;
+                    let (lo, hi) = filter.integer_bounds()?;
+                    (lo == hi).then_some((col.index(), lo))
+                })
+                .collect();
+            if !constants.is_empty() {
+                for (keys, filter) in build_specs.iter().zip(&mut built) {
+                    if keys.len() < 2 {
+                        continue;
+                    }
+                    if let Some(unique) = Arc::get_mut(filter) {
+                        unique.component_constants = keys
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, key)| {
+                                let col = key.downcast_ref::<Column>()?;
+                                constants.get(&col.index()).map(|&value| (i, value))
+                            })
+                            .collect();
+                    }
+                }
+            }
             if self.config.log_transfer_steps {
                 eprintln!(
                     "  [build] distinct={} cache_hits={} workers={} elapsed_ms={:.3}",

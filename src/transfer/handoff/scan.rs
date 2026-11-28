@@ -372,6 +372,17 @@ fn integer_pruning_predicates(
         let Some(cascade) = predicate.downcast_ref::<CascadePredicate>() else {
             continue;
         };
+        for &(i, value) in &cascade.filter.component_constants {
+            if let Some(key) = cascade.keys.get(i) {
+                if let Some(value) = integer_scalar(value, &key.data_type(schema)?) {
+                    bounds.push(Arc::new(BinaryExpr::new(
+                        Arc::clone(key),
+                        Operator::Eq,
+                        Arc::new(Literal::new(value)),
+                    )) as Arc<dyn PhysicalExpr>);
+                }
+            }
+        }
         let [key] = cascade.keys.as_slice() else {
             continue;
         };
