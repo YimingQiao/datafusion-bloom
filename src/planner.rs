@@ -79,6 +79,12 @@ impl QueryPlanner for BloomQueryPlanner {
             .create_physical_plan(logical_plan, session)
             .await?;
 
+        // A threshold above one requests transfer even for an unchanged input.
+        if self.config.excitation_threshold <= 1.0 && crate::graph::native_single_join(&formal_plan)
+        {
+            return Ok(formal_plan);
+        }
+
         // A table-operator child must be independently executable during
         // transfer. Runtime state produced by a surrounding join cannot be part
         // of P0, so build a separate P0 with dynamic-filter mechanisms disabled.

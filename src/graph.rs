@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use datafusion::common::{NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::JoinType;
 use datafusion::physical_expr::PhysicalExpr;
@@ -309,6 +310,54 @@ fn resolve_column(expr: &Arc<dyn PhysicalExpr>, lineage: &[Option<Origin>]) -> O
 fn contains_hash_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<HashJoinExec>().is_some()
         || plan.children().into_iter().any(contains_hash_join)
+}
+
+/// A single hash join with its own filter installed in the probe scan can
+/// perform the build-to-probe reduction during native execution.
+pub(crate) fn native_single_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        if join.join_type() != &JoinType::Inner
+            || join.filter().is_some()
+            || single_scan(join.left()).is_none()
+        {
+            return false;
+        }
+        let predicate = single_scan(join.right())
+            .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+            .and_then(|scan| scan.file_source().downcast_ref::<ParquetSource>())
+            .and_then(FileSource::filter);
+        return predicate.is_some_and(|probe| {
+            join.dynamic_expressions_produced()
+                .iter()
+                .filter_map(|expr| expr.expression_id())
+                .any(|id| contains_expression_id(&probe, id))
+        });
+    }
+    matches!(plan.children().as_slice(), [child] if native_single_join(child))
+}
+
+fn contains_expression_id(expr: &Arc<dyn PhysicalExpr>, id: u64) -> bool {
+    expr.expression_id() == Some(id)
+        || expr
+            .children()
+            .iter()
+            .any(|child| contains_expression_id(child, id))
+}
+
+fn single_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&DataSourceExec> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+        return Some(scan);
+    }
+    match plan.children().as_slice() {
+        [child]
+            if plan.fetch().is_none()
+                && (is_identity_wrapper(plan.name())
+                    || plan.downcast_ref::<ProjectionExec>().is_some()) =>
+        {
+            single_scan(child)
+        }
+        _ => None,
+    }
 }
 
 /// Test whether a subtree crosses a join boundary. A subtree that does not is
