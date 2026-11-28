@@ -79,45 +79,6 @@ transfer stage followed by an unchanged engine-native join stage. This crate
 implements that boundary with DataFusion physical plans, Parquet predicates,
 and compact Arrow materializations.
 
-## Results
-
-DataFusion 54.1.0 on two Intel Xeon Platinum 8474C CPUs. Each query uses one
-thread, the Parquet pages are prewarmed outside query timing, and the table
-reports one complete measured pass over every query. SQL planning, transfer,
-materialization, joins, aggregation, and full output consumption are included.
-
-| Workload | Parquet | Queries | DataFusion | Bloom | Total speedup |
-|---|---:|---:|---:|---:|---:|
-| CEB IMDB | 1.43 GB, compressed | 3,133 | 3,948.177 s | 2,119.400 s | **1.863×** |
-| JOB | 1.43 GB, compressed | 113 | 102.378 s | 69.398 s | **1.475×** |
-| JOB | 2.58 GB, uncompressed | 113 | 78.025 s | 45.613 s | **1.711×** |
-| STATS-CEB | 12.9 MB, compressed | 146 | 186.347 s | 174.083 s | **1.070×** |
-| TPC-H SF10 | 2.47 GB, compressed | 22 | 83.506 s | 74.437 s | **1.122×** |
-
-The default FullRows handoff also materializes DataFusion's physical scan
-partitions in parallel. On the same machine and data, an eight-thread pass
-gives:
-
-| Workload | Parquet | Queries | DataFusion | Bloom | Total speedup |
-|---|---:|---:|---:|---:|---:|
-| CEB IMDB | 1.43 GB, compressed | 3,133 | 1,306.373 s | 533.061 s | **2.451×** |
-| JOB | 1.43 GB, compressed | 113 | 28.065 s | 15.894 s | **1.766×** |
-| JOB | 2.58 GB, uncompressed | 113 | 24.889 s | 11.253 s | **2.212×** |
-| STATS-CEB | 12.9 MB, compressed | 146 | 182.136 s | 54.444 s | **3.345×** |
-| TPC-H SF10 | 2.47 GB, compressed | 22 | 18.803 s | 13.636 s | **1.379×** |
-
-All 3,527 Baseline/Bloom result pairs in each complete suite produced identical
-complete-output fingerprints. Both sides use the same files, filter pushdown,
-native 8,192-row batch size, and join dynamic filters. A prepared sample is
-built once per immutable source and reused across its long-lived Bloom session.
-
-The benchmark temporarily uses owned Arrow strings for both sides to avoid a
-DataFusion 54.1 `Utf8View` join-performance cliff. CEB uses `LargeUtf8` because
-some stock DataFusion intermediates exceed the 32-bit `Utf8` offset limit; the
-other string workloads use `Utf8`. These are benchmark data representations,
-not Bloom scheduling options. See the reproducibility notes below for the exact
-commands and the guarded-cast normalization required by CEB.
-
 ## Compatibility
 
 Bloom releases follow DataFusion's major-version boundary:
@@ -167,27 +128,14 @@ let config = BloomConfig::default().with_all_bounded_sources();
 let state = install_bloom(state, config)?;
 ```
 
-## Running the benchmarks
+## Benchmarks
 
-The repository includes independently pinned preparation scripts for CEB IMDB,
-JOB, STATS-CEB, and TPC-H, plus one runner for the full table. After preparing
-the data as documented in [benchmark/README.md](benchmark/README.md), run all
-workloads or a named subset from the repository root:
+We recommend the **Join Order Benchmark (JOB)** and **CEB-IMDb** for evaluating
+Bloom on multi-join analytical queries. Both use IMDB data, with selective
+predicates and varied join structures.
 
-```bash
-benchmark/scripts/run-benchmarks.sh
-benchmark/scripts/run-benchmarks.sh ceb-imdb job-uncompressed stats-ceb
-```
-
-The runner includes planning, transfer, materialization, joins, and complete
-output consumption in elapsed time, alternates Baseline and Bloom execution
-order, and checks an order-independent fingerprint for every result. Raw logs
-and environment metadata go to the ignored `benchmark_results/` directory.
-Set `BLOOM_BENCH_WARMUPS=1 BLOOM_BENCH_RUNS=3` for per-query medians; both
-Results tables use the script's practical full-suite default of one prewarmed
-pass.
-The parallel table uses
-`BLOOM_BENCH_THREADS=8 benchmark/scripts/run-benchmarks.sh`.
+See the [benchmark guide](benchmark/README.md) for data preparation and commands
+to compare native DataFusion with Bloom using the same queries and data.
 
 ## Configuration
 
