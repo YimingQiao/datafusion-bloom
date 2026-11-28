@@ -84,11 +84,6 @@ impl QueryPlanner for BloomQueryPlanner {
         // of P0, so build a separate P0 with dynamic-filter mechanisms disabled.
         let mut p0_state = session_state.clone();
         let optimizer = &mut p0_state.config_mut().options_mut().optimizer;
-        // Keep DataFusion's already selected join tree and build/probe sides.
-        // Bloom rewrites table-operator leaves after the native optimizer, as
-        // the DuckDB extension does. Reconstructing join order from exact
-        // handoff row counts is unsafe: ordinary NDV statistics can badly
-        // underestimate a duplicate-heavy intermediate relation.
         optimizer.enable_dynamic_filter_pushdown = false;
         optimizer.enable_join_dynamic_filter_pushdown = false;
         optimizer.enable_topk_dynamic_filter_pushdown = false;
@@ -102,7 +97,7 @@ impl QueryPlanner for BloomQueryPlanner {
             Arc::clone(&self.samples),
             Arc::clone(&self.parquet_layouts),
         );
-        let rewritten = match transfer
+        let (rewritten, join_changed) = match transfer
             .rewrite(p0, Arc::clone(&formal_plan), session_state.task_ctx())
             .await
         {
@@ -114,12 +109,24 @@ impl QueryPlanner for BloomQueryPlanner {
                 if self.config.log_transfer_steps {
                     eprintln!("[Bloom] fallback=native reason={error}");
                 }
-                formal_plan
+                (formal_plan, false)
             }
             Err(error) => return Err(error),
         };
 
-        if self.config.reoptimize {
+        if join_changed {
+            // Restore required distributions and dynamic filters on the new tree.
+            let rules = session_state
+                .physical_optimizers()
+                .iter()
+                .filter(|rule| rule.name() != "join_selection")
+                .cloned()
+                .collect();
+            let state = SessionStateBuilder::new_from_existing(session_state.clone())
+                .with_physical_optimizer_rules(rules)
+                .build();
+            default_planner.optimize_physical_plan(rewritten, &state, |_, _| {})
+        } else if self.config.reoptimize {
             default_planner.optimize_physical_plan(rewritten, session_state, |_, _| {})
         } else {
             Ok(rewritten)

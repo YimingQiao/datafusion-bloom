@@ -38,13 +38,21 @@ SQL -> DataFusion optimized plan
   transfer: estimate -> propagate -> materialize
              |
              v
-  join: the same DataFusion HashJoinExec tree
+  join: use transfer statistics to refine the DataFusion HashJoinExec tree
 ```
 
 Bloom divides execution into two strict stages. **Transfer** propagates safe
 join-key membership across the graph and produces compact table handoffs.
 **Join** substitutes those handoffs into DataFusion's already optimized plan
 and runs its stock joins, aggregates, exchanges, and output operators.
+
+Transfer can reveal that a join key has very few distinct values even when both
+inputs retain many rows. Bloom supplies these observed domain bounds to the
+physical planner. When an inner join would build a large hash table on such
+an intermediate result, Bloom considers joining the other two inputs first
+using their existing equality predicates. It changes the join order when the
+estimated intermediate shrinks substantially. If the order stays the same,
+it can still build the hash table on the smaller input.
 
 ## What Bloom adds
 
@@ -58,8 +66,8 @@ and runs its stock joins, aggregates, exchanges, and output operators.
 - **Early filtering.** Transfer membership runs before expensive local string
   predicates when the source supports it and can provide sound Parquet pruning
   bounds for exact integer domains.
-- **Native formal execution.** Bloom does not add a join operator or rerun join
-  ordering by default. Exact joins still determine the final result.
+- **Native formal execution.** DataFusion executes the selected physical plan
+  using its ordinary exact joins.
 - **Fail-open planning.** Unsupported shapes keep DataFusion's native plan;
   recoverable transfer or memory-pool failures release temporary handoffs and
   use that same native plan.

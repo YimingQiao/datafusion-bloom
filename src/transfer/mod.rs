@@ -85,6 +85,7 @@ use handoff::{
     materialization_widths, required_join_columns, strip_verified_local_filters,
 };
 mod inspection;
+mod join_order;
 use inspection::*;
 mod materialization;
 mod membership;
@@ -249,6 +250,7 @@ struct CascadeFilter {
 
 #[derive(Debug)]
 struct TableRuntime {
+    key_domains: BTreeMap<usize, usize>,
     initial_estimate: f64,
     estimated_rows: f64,
     baseline_rows: f64,
@@ -327,7 +329,7 @@ impl BloomTransferEngine {
         transfer_plan: Arc<dyn ExecutionPlan>,
         formal_plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+    ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
         let transfer_started = Instant::now();
         // Scalar-subquery expressions are populated by ScalarSubqueryExec at
         // formal execution time. Executing one of its descendants as an
@@ -337,10 +339,10 @@ impl BloomTransferEngine {
             if self.config.log_transfer_steps {
                 eprintln!("[Bloom] scope skipped: scalar_subquery_dependency");
             }
-            return Ok(formal_plan);
+            return Ok((formal_plan, false));
         }
         let Some(graph) = BloomGraph::build(&transfer_plan, &self.config)? else {
-            return Ok(formal_plan);
+            return Ok((formal_plan, false));
         };
         let initialize_started = Instant::now();
         let mut tables = initialize_tables(
@@ -505,6 +507,12 @@ impl BloomTransferEngine {
                     filter_cache.insert((source, activation.snapshot.clone()), Arc::clone(&filter));
                     filter
                 };
+                if let [key] = activation.edge.source_keys.as_slice()
+                    && let Some(col) = key.downcast_ref::<Column>()
+                    && let Some(bound) = filter.compact_integer_ndv()
+                {
+                    tables[source].key_domains.insert(col.index(), bound);
+                }
                 let cascade = CascadeFilter {
                     keys: activation.edge.destination_keys.clone(),
                     filter,
@@ -557,6 +565,7 @@ impl BloomTransferEngine {
         let finish_started = Instant::now();
         let rewritten = self
             .finish_handoffs(
+                transfer_plan,
                 formal_plan,
                 &graph,
                 tables,
@@ -582,12 +591,13 @@ impl BloomTransferEngine {
     /// formal scan; all other filtered destinations are materialized exactly.
     async fn finish_handoffs(
         &self,
+        transfer_plan: Arc<dyn ExecutionPlan>,
         formal_plan: Arc<dyn ExecutionPlan>,
         graph: &BloomGraph,
         mut tables: Vec<TableRuntime>,
         services: &HandoffServices,
         random_state: &RandomState,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+    ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
         let mut retained_handoff_ids = vec![];
         let mut direct_handoff_ids = vec![];
         for (id, table) in tables.iter().enumerate() {
@@ -624,10 +634,10 @@ impl BloomTransferEngine {
             if self.config.log_transfer_steps {
                 eprintln!("[Bloom] handoff skipped: native_first_hop_coverage");
             }
-            return Ok(formal_plan);
+            return Ok((formal_plan, false));
         }
         if retained_handoff_ids.is_empty() && direct_handoff_ids.is_empty() {
-            return Ok(formal_plan);
+            return Ok((formal_plan, false));
         }
 
         // Composite destinations have exact filters already but cannot use a
@@ -716,6 +726,7 @@ impl BloomTransferEngine {
             let Some(handoff) = tables[id].handoff.take() else {
                 return internal_err!("missing Bloom materialization for table {id}");
             };
+            let mut domains = Vec::new();
             let replacement = match handoff {
                 TransferHandoff::FullRows(mut data) => {
                     let reservation = data.reservation.take().ok_or_else(|| {
@@ -732,6 +743,24 @@ impl BloomTransferEngine {
                         &services.context,
                         Some(reservation),
                     )?;
+                    let table = &mut tables[id];
+                    for probe in table
+                        .pending_filters
+                        .iter()
+                        .take(table.applied_filter_count)
+                    {
+                        if let [key] = probe.keys.as_slice()
+                            && let Some(col) = key.downcast_ref::<Column>()
+                            && let Some(bound) = probe.filter.compact_integer_ndv()
+                        {
+                            table
+                                .key_domains
+                                .entry(col.index())
+                                .and_modify(|v| *v = (*v).min(bound))
+                                .or_insert(bound);
+                        }
+                    }
+                    domains.extend(table.key_domains.iter().map(|(&col, &bound)| (col, bound)));
                     collection.into_exec(format!("table-{id}"), data.properties)?
                 }
                 TransferHandoff::RowLocations { data, layout, .. } => {
@@ -750,7 +779,7 @@ impl BloomTransferEngine {
                     layout.rewrite_formal_plan(formal, &data.partitions)?
                 }
             };
-            replacements.push((graph.tables[id].path.clone(), replacement));
+            replacements.push((graph.tables[id].path.clone(), replacement, domains));
         }
 
         for id in direct_handoff_ids {
@@ -767,7 +796,7 @@ impl BloomTransferEngine {
                     tables[id].pending_filters.len()
                 );
             }
-            replacements.push((graph.tables[id].path.clone(), replacement));
+            replacements.push((graph.tables[id].path.clone(), replacement, Vec::new()));
         }
 
         // Paths come from P0, whose dynamic-filter options only change scan
@@ -775,11 +804,34 @@ impl BloomTransferEngine {
         // replacements to the separately planned native formal tree so all
         // untouched scans keep their join-owned runtime filters.
         let mut rewritten = formal_plan;
-        replacements.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
-        for (path, replacement) in replacements {
+        replacements.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.len()));
+        if replacements
+            .iter()
+            .any(|(_, _, domains)| !domains.is_empty())
+        {
+            let mut candidate = transfer_plan;
+            for (path, replacement, domains) in &replacements {
+                let input = crate::collection::BloomCollectionSource::with_key_domains(
+                    replacement,
+                    domains,
+                );
+                candidate = replace_at_path(candidate, path, input)?;
+            }
+            let limit = services
+                .context
+                .session_config()
+                .options()
+                .optimizer
+                .hash_join_single_partition_threshold_rows;
+            let decision = join_order::reduce_oversized_builds(candidate, limit)?;
+            if decision.transformed {
+                return Ok((decision.data, true));
+            }
+        }
+        for (path, replacement, _) in replacements {
             rewritten = replace_at_path(rewritten, &path, replacement)?;
         }
-        Ok(rewritten)
+        Ok((rewritten, false))
     }
 }
 
@@ -840,6 +892,7 @@ async fn initialize_tables(
                 statistics_estimate.unwrap_or(base_estimate) as f64
             };
             Ok::<_, DataFusionError>(TableRuntime {
+                key_domains: BTreeMap::new(),
                 initial_estimate,
                 estimated_rows: initial_estimate,
                 baseline_rows: (base_estimate as f64).max(initial_estimate),
