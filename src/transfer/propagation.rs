@@ -6,6 +6,8 @@ use crate::compat::is_resource_exhausted;
 /// Local filters remove write contention, but each worker temporarily owns a
 /// complete copy. Bound that tradeoff independently of propagation policy.
 const MAX_PARALLEL_MEMBERSHIP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FINGERPRINT_ROWS: usize = 2048;
+const _: () = assert!(MAX_FINGERPRINT_ROWS < MIN_ROWS_PER_MEMBERSHIP_WORKER);
 const MIN_ROWS_PER_MEMBERSHIP_WORKER: usize = 32 * 1024;
 
 struct IntegerBounds {
@@ -246,6 +248,7 @@ pub(super) async fn build_transfer_filters(
     };
 
     let mut filters = allocate_transfer_filters(
+        &keys,
         &integral,
         &bounds,
         source.row_count(),
@@ -310,6 +313,7 @@ pub(super) async fn build_transfer_filters(
     let mut worker_filters = vec![filters];
     for _ in 1..worker_count {
         match allocate_transfer_filters(
+            &keys,
             &integral,
             &bounds,
             source.row_count(),
@@ -365,6 +369,7 @@ pub(super) async fn build_transfer_filters(
 }
 
 fn allocate_transfer_filters(
+    keys: &[JoinKeySpec],
     integral: &[bool],
     bounds: &[Option<(i128, i128)>],
     row_count: usize,
@@ -373,6 +378,16 @@ fn allocate_transfer_filters(
 ) -> Result<Vec<TransferBloomFilter>> {
     let mut filters = Vec::with_capacity(bounds.len());
     for (index, bounds) in bounds.iter().enumerate() {
+        if (2..=MAX_FINGERPRINT_ROWS).contains(&row_count) && keys[index].len() > 1 {
+            match TransferBloomFilter::try_small_fingerprints(row_count, context) {
+                Ok(filter) => {
+                    filters.push(filter);
+                    continue;
+                }
+                Err(error) if is_resource_exhausted(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let dense = if integral[index]
             && let Some((minimum, maximum)) = bounds
             && let Some(max_bits) = dense_integer_bits(*minimum, *maximum, row_count)

@@ -23,6 +23,7 @@ pub(crate) struct TransferBloomFilter {
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 enum FilterStorage {
+    SmallFingerprints(Box<[u64]>),
     Sector(Box<[SectorWord]>),
     Bloom {
         words: Box<[u64]>,
@@ -65,7 +66,28 @@ fn sectors(hash: u64, count: usize) -> (usize, u32, usize, u32) {
     )
 }
 
+/// Probe an open-addressed set of precomputed composite-key fingerprints.
+#[inline]
+fn fingerprint_slot(slots: &[u64], hash: u64) -> usize {
+    let mask = slots.len() - 1;
+    let mut index = hash as usize & mask;
+    while slots[index] != 0 && slots[index] != hash {
+        index = (index + 1) & mask;
+    }
+    index
+}
+
 impl TransferBloomFilter {
+    /// Retain one fingerprint per composite key in small serial builds.
+    pub(crate) fn try_small_fingerprints(rows: usize, context: &TaskContext) -> Result<Self> {
+        let capacity = (2 * rows).next_power_of_two();
+        let reservation = reserve_filter_bytes(capacity * size_of::<u64>(), context)?;
+        Ok(Self {
+            storage: FilterStorage::SmallFingerprints(vec![0; capacity].into_boxed_slice()),
+            _reservation: Some(reservation),
+        })
+    }
+
     /// Count an exact one-word domain without scanning a larger filter.
     pub(crate) fn compact_integer_ndv(&self) -> Option<usize> {
         match &self.storage {
@@ -189,7 +211,9 @@ impl TransferBloomFilter {
             FilterStorage::DenseInteger {
                 minimum, maximum, ..
             } => Some((*minimum, *maximum)),
-            FilterStorage::Bloom { .. } | FilterStorage::Sector(_) => None,
+            FilterStorage::Bloom { .. }
+            | FilterStorage::Sector(_)
+            | FilterStorage::SmallFingerprints(_) => None,
         }
     }
 
@@ -267,6 +291,11 @@ impl TransferBloomFilter {
 
     #[inline]
     pub(crate) fn insert(&mut self, hash: u64) {
+        if let FilterStorage::SmallFingerprints(slots) = &mut self.storage {
+            let index = fingerprint_slot(slots, hash);
+            slots[index] = hash;
+            return;
+        }
         if let FilterStorage::Sector(words) = &mut self.storage {
             let (a, m, b, n) = sectors(hash, words.len());
             *words[a].0.get_mut() |= m;
@@ -292,6 +321,10 @@ impl TransferBloomFilter {
 
     #[inline]
     pub(crate) fn might_contain(&self, hash: u64) -> bool {
+        if let FilterStorage::SmallFingerprints(slots) = &self.storage {
+            // Zero is conservatively accepted when it denotes an empty slot.
+            return slots[fingerprint_slot(slots, hash)] == hash;
+        }
         if let FilterStorage::Sector(words) = &self.storage {
             let (a, m, b, n) = sectors(hash, words.len());
             return (words[a].0.load(Ordering::Relaxed) & m == m)
@@ -382,7 +415,9 @@ impl TransferBloomFilter {
     pub(crate) fn allocated_bytes(&self) -> usize {
         match &self.storage {
             FilterStorage::Sector(words) => words.len() * size_of::<u32>(),
-            FilterStorage::Bloom { words, .. } | FilterStorage::DenseInteger { words, .. } => {
+            FilterStorage::SmallFingerprints(words)
+            | FilterStorage::Bloom { words, .. }
+            | FilterStorage::DenseInteger { words, .. } => {
                 words.len().saturating_mul(std::mem::size_of::<u64>())
             }
         }
@@ -392,9 +427,9 @@ impl TransferBloomFilter {
     pub(crate) fn bit_count(&self) -> usize {
         match &self.storage {
             FilterStorage::Sector(words) => words.len() * 32,
-            FilterStorage::Bloom { words, .. } | FilterStorage::DenseInteger { words, .. } => {
-                words.len() * 64
-            }
+            FilterStorage::SmallFingerprints(words)
+            | FilterStorage::Bloom { words, .. }
+            | FilterStorage::DenseInteger { words, .. } => words.len() * 64,
         }
     }
 }
@@ -441,6 +476,26 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array};
 
     use super::{AtomicU32, FilterStorage, SectorWord, TransferBloomFilter};
+
+    #[test]
+    fn compact_fingerprint_probe_wraps_and_accepts_duplicate_and_zero_keys() {
+        let mut f = TransferBloomFilter {
+            storage: super::FilterStorage::SmallFingerprints(vec![0; 4096].into_boxed_slice()),
+            _reservation: None,
+        };
+        for i in 0..2048u64 {
+            let hash = 4095 + i * 4096;
+            f.insert(hash);
+            f.insert(hash);
+        }
+        f.insert(0);
+        assert!(f.might_contain(0));
+        for i in 0..2048u64 {
+            assert!(f.might_contain(4095 + i * 4096));
+        }
+        assert!(!f.might_contain(4095 + 2048 * 4096));
+        assert!(!f.might_contain(8));
+    }
 
     #[test]
     fn sector_membership_preserves_insertions_and_worker_union() {
