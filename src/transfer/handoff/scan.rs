@@ -299,11 +299,9 @@ fn transfer_scan_plan_impl(
     ProjectionPushdown::new().optimize(rewritten, &options)
 }
 
-/// Put Bloom membership before P0-owned local predicates in a Parquet
-/// `RowFilter`. DataFusion's optional generic reordering only considers each
-/// predicate's compressed input bytes, not the cardinality already measured by
-/// Bloom. A narrow integer key can therefore be placed after an expensive
-/// string predicate even when it rejects nearly every row.
+/// Prefer a single-column string equality before a composite membership probe:
+/// rows rejected by the equality need neither key decoding nor tuple hashing.
+/// Otherwise retain membership priority over expensive local predicates.
 fn prioritize_parquet_membership(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(source_exec) = plan.downcast_ref::<DataSourceExec>()
         && let Some(base) = source_exec.data_source().downcast_ref::<FileScanConfig>()
@@ -320,8 +318,15 @@ fn prioritize_parquet_membership(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn
             }
         }
         let source_schema = source_exec.schema();
+        let table_schema = parquet_source.table_schema().table_schema();
+        let composite = conjuncts.iter().any(|expr| {
+            expr.downcast_ref::<CascadePredicate>()
+                .is_some_and(|p| p.keys.len() > 1)
+        });
         conjuncts.sort_by_key(|predicate| {
-            if contains_cascade_predicate(predicate) {
+            if composite && is_string_literal_equality(predicate, table_schema.as_ref()) {
+                -1
+            } else if contains_cascade_predicate(predicate) {
                 0
             } else if predicate_is_expensive(predicate, source_schema.as_ref()) {
                 2
@@ -349,6 +354,31 @@ fn prioritize_parquet_membership(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn
         .map(|child| prioritize_parquet_membership(Arc::clone(child)))
         .collect::<Result<Vec<_>>>()?;
     replace_children_if_necessary(plan, children)
+}
+
+fn is_string_literal_equality(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
+        return false;
+    };
+    if *binary.op() != Operator::Eq {
+        return false;
+    }
+    let column = if binary.right().downcast_ref::<Literal>().is_some() {
+        binary.left()
+    } else if binary.left().downcast_ref::<Literal>().is_some() {
+        binary.right()
+    } else {
+        return false;
+    };
+    column
+        .downcast_ref::<Column>()
+        .and_then(|col| schema.fields().get(col.index()))
+        .is_some_and(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        })
 }
 
 fn contains_cascade_predicate(predicate: &Arc<dyn PhysicalExpr>) -> bool {
