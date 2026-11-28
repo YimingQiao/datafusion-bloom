@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array,
@@ -18,8 +20,10 @@ pub(crate) struct TransferBloomFilter {
     _reservation: Option<MemoryReservation>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 enum FilterStorage {
+    Sector(Box<[SectorWord]>),
     Bloom {
         words: Box<[u64]>,
         bit_mask: usize,
@@ -31,6 +35,34 @@ enum FilterStorage {
         minimum: i128,
         maximum: i128,
     },
+}
+
+#[derive(Debug)]
+struct SectorWord(AtomicU32);
+#[cfg(test)]
+impl PartialEq for SectorWord {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.load(Ordering::Relaxed) == other.0.load(Ordering::Relaxed)
+    }
+}
+#[cfg(test)]
+impl Eq for SectorWord {}
+
+// Two sector probes within one 64-byte block, following DuckDB Bloom's
+// CacheSectorizedBF. The low and high hash halves select seven bits.
+#[inline]
+fn sectors(hash: u64, count: usize) -> (usize, u32, usize, u32) {
+    let lo = hash as u32;
+    let hi = (hash >> 32) as u32;
+    let a = ((lo & 0x1ffff) | ((hi << 14) & (0x1ff << 17))) as usize & (count - 1);
+    let b = a ^ (8 + (hi & 7) as usize);
+    let mask = |key: u32, shift: u32| 1u32 << ((key >> shift) & 31);
+    (
+        a,
+        mask(lo, 17) | mask(lo, 22) | mask(lo, 27),
+        b,
+        mask(hi, 12) | mask(hi, 17) | mask(hi, 22) | mask(hi, 27),
+    )
 }
 
 impl TransferBloomFilter {
@@ -57,6 +89,22 @@ impl TransferBloomFilter {
     ) -> Result<Self> {
         let (bit_count, probes) = bloom_shape(expected_items, false_positive_rate);
         let reservation = reserve_filter_bytes(bit_count.div_ceil(8), context)?;
+        // The two-sector layout uses seven probe bits and at most 26 address
+        // bits. Keep the configurable layout for small or tightly sized
+        // filters, where the sector layout can exceed the requested rate.
+        if false_positive_rate == 0.01
+            && bit_count / expected_items.max(1) >= 12
+            && (8 * 1024 * 1024..=1usize << 31).contains(&bit_count)
+        {
+            return Ok(Self {
+                storage: FilterStorage::Sector(
+                    (0..bit_count / 32)
+                        .map(|_| SectorWord(AtomicU32::new(0)))
+                        .collect(),
+                ),
+                _reservation: Some(reservation),
+            });
+        }
         Ok(Self {
             storage: FilterStorage::Bloom {
                 words: vec![0; bit_count / 64].into_boxed_slice(),
@@ -131,7 +179,7 @@ impl TransferBloomFilter {
             FilterStorage::DenseInteger {
                 minimum, maximum, ..
             } => Some((*minimum, *maximum)),
-            FilterStorage::Bloom { .. } => None,
+            FilterStorage::Bloom { .. } | FilterStorage::Sector(_) => None,
         }
     }
 
@@ -194,8 +242,27 @@ impl TransferBloomFilter {
         }
     }
 
+    pub(crate) fn supports_shared_build(&self) -> bool {
+        matches!(self.storage, FilterStorage::Sector(_))
+    }
+
+    pub(crate) fn insert_shared_sector(&self, hash: u64) {
+        let FilterStorage::Sector(words) = &self.storage else {
+            unreachable!()
+        };
+        let (a, m, b, n) = sectors(hash, words.len());
+        words[a].0.fetch_or(m, Ordering::Relaxed);
+        words[b].0.fetch_or(n, Ordering::Relaxed);
+    }
+
     #[inline]
     pub(crate) fn insert(&mut self, hash: u64) {
+        if let FilterStorage::Sector(words) = &mut self.storage {
+            let (a, m, b, n) = sectors(hash, words.len());
+            *words[a].0.get_mut() |= m;
+            *words[b].0.get_mut() |= n;
+            return;
+        }
         let FilterStorage::Bloom {
             words,
             bit_mask,
@@ -215,6 +282,11 @@ impl TransferBloomFilter {
 
     #[inline]
     pub(crate) fn might_contain(&self, hash: u64) -> bool {
+        if let FilterStorage::Sector(words) = &self.storage {
+            let (a, m, b, n) = sectors(hash, words.len());
+            return (words[a].0.load(Ordering::Relaxed) & m == m)
+                & (words[b].0.load(Ordering::Relaxed) & n == n);
+        }
         let FilterStorage::Bloom {
             words,
             bit_mask,
@@ -243,6 +315,12 @@ impl TransferBloomFilter {
     /// no hashing and preserves the serial filter exactly.
     pub(crate) fn merge_from(&mut self, other: &Self) -> Result<()> {
         match (&mut self.storage, &other.storage) {
+            (FilterStorage::Sector(a), FilterStorage::Sector(b)) if a.len() == b.len() => {
+                for (dst, src) in a.iter_mut().zip(b.iter()) {
+                    *dst.0.get_mut() |= src.0.load(Ordering::Relaxed);
+                }
+                Ok(())
+            }
             (
                 FilterStorage::Bloom {
                     words,
@@ -293,6 +371,7 @@ impl TransferBloomFilter {
     /// Bytes charged to the query memory pool by this structure.
     pub(crate) fn allocated_bytes(&self) -> usize {
         match &self.storage {
+            FilterStorage::Sector(words) => words.len() * size_of::<u32>(),
             FilterStorage::Bloom { words, .. } | FilterStorage::DenseInteger { words, .. } => {
                 words.len().saturating_mul(std::mem::size_of::<u64>())
             }
@@ -302,6 +381,7 @@ impl TransferBloomFilter {
     #[cfg(test)]
     pub(crate) fn bit_count(&self) -> usize {
         match &self.storage {
+            FilterStorage::Sector(words) => words.len() * 32,
             FilterStorage::Bloom { words, .. } | FilterStorage::DenseInteger { words, .. } => {
                 words.len() * 64
             }
@@ -350,7 +430,71 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array};
 
-    use super::TransferBloomFilter;
+    use super::{AtomicU32, FilterStorage, SectorWord, TransferBloomFilter};
+
+    #[test]
+    fn sector_membership_preserves_insertions_and_worker_union() {
+        let make = || TransferBloomFilter {
+            storage: FilterStorage::Sector(
+                (0..1 << 15)
+                    .map(|_| SectorWord(AtomicU32::new(0)))
+                    .collect(),
+            ),
+            _reservation: None,
+        };
+        let mut a = make();
+        let mut b = make();
+        let mut serial = make();
+        let mut state = 9u64;
+        let mut hashes = vec![];
+        for i in 0..80000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            hashes.push(state);
+            if i % 2 == 0 {
+                a.insert(state);
+            } else {
+                b.insert(state);
+            }
+            serial.insert(state);
+        }
+        a.merge_from(&b).unwrap();
+        assert_eq!(a.storage, serial.storage);
+        assert!(hashes.iter().all(|h| a.might_contain(*h)));
+        assert!(hashes.iter().filter(|h| a.might_contain(!**h)).count() < hashes.len() / 100);
+    }
+
+    #[test]
+    fn concurrent_sector_build_matches_serial() {
+        let shared = TransferBloomFilter {
+            storage: FilterStorage::Sector(
+                (0..1024).map(|_| SectorWord(AtomicU32::new(0))).collect(),
+            ),
+            _reservation: None,
+        };
+        let mut serial = TransferBloomFilter {
+            storage: FilterStorage::Sector(
+                (0..1024).map(|_| SectorWord(AtomicU32::new(0))).collect(),
+            ),
+            _reservation: None,
+        };
+        let hash = |i: u64| i.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let filter = &shared;
+                scope.spawn(move || {
+                    for i in (worker..16000).step_by(4) {
+                        filter.insert_shared_sector(hash(i));
+                    }
+                });
+            }
+        });
+        for i in 0..16000 {
+            serial.insert(hash(i));
+        }
+        assert_eq!(serial.storage, shared.storage);
+    }
 
     #[test]
     fn inserted_hashes_are_never_rejected() {

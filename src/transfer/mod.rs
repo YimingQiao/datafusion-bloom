@@ -117,6 +117,9 @@ struct HandoffData {
     row_count: usize,
     generation: u64,
     reservation: Option<MemoryReservation>,
+    // FullRows preserves the actual scan plan's partition membership/order.
+    // Row-location handoffs have a separate reconstruction path.
+    properties: Option<Arc<PlanProperties>>,
 }
 
 /// Query-local result of committing a table as a transfer source.
@@ -140,6 +143,7 @@ impl TransferHandoff {
         input_row_hint: usize,
         filtered: bool,
         reservation: MemoryReservation,
+        properties: Arc<PlanProperties>,
     ) -> Self {
         let row_count = count_rows(&partitions);
         Self::FullRows(HandoffData {
@@ -148,6 +152,7 @@ impl TransferHandoff {
             row_count,
             generation: u64::from(filtered),
             reservation: Some(reservation),
+            properties: Some(properties),
         })
     }
 
@@ -166,6 +171,7 @@ impl TransferHandoff {
                 row_count,
                 generation: u64::from(filtered),
                 reservation: None,
+                properties: None,
             },
             original_columns,
             layout,
@@ -406,11 +412,6 @@ impl BloomTransferEngine {
                 );
             }
 
-            // Match Bloom's excitation semantics: committing a source advances
-            // its comparison baseline to the estimate that caused the
-            // excitation. The exact materialized cardinality is execution data,
-            // not a replacement for the estimator's state.
-            let committed_estimate = tables[source].estimated_rows;
             let required_columns = required_join_columns(&graph, source)?;
             let handoff_started = Instant::now();
             ensure_transfer_handoff(
@@ -421,18 +422,17 @@ impl BloomTransferEngine {
                 &random_state,
             )
             .await?;
-            if tables[source].handoff.is_none() {
-                return Err(DataFusionError::Internal(format!(
+            let table = &mut tables[source];
+            let handoff = table.handoff.as_ref().ok_or_else(|| {
+                DataFusionError::Internal(format!(
                     "missing Bloom materialization for source {source}"
-                )));
-            }
-            tables[source].baseline_rows = committed_estimate;
+                ))
+            })?;
+            // Future reductions are measured against the rows that built this filter.
+            let source_rows = handoff.row_count();
+            table.baseline_rows = source_rows as f64;
+            table.estimated_rows = table.baseline_rows;
             if self.config.log_transfer_steps {
-                let handoff = tables[source].handoff.as_ref().ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "missing Bloom materialization for logged source {source}"
-                    ))
-                })?;
                 eprintln!(
                     "  [handoff] source={} kind={} rows={} columns={} elapsed_ms={:.3}",
                     source,
@@ -452,11 +452,7 @@ impl BloomTransferEngine {
             // This is an exact table-operator result, not a sampling estimate.
             // An empty input makes its inner-join subtree empty, so scanning
             // pending destinations cannot improve formal execution.
-            if tables[source]
-                .handoff
-                .as_ref()
-                .is_some_and(|handoff| handoff.row_count() == 0)
-            {
+            if source_rows == 0 {
                 for table in &mut tables {
                     table.pending_filters.clear();
                     table.applied_filter_count = 0;
@@ -736,7 +732,7 @@ impl BloomTransferEngine {
                         &services.context,
                         Some(reservation),
                     )?;
-                    collection.into_exec(format!("table-{id}"))?
+                    collection.into_exec(format!("table-{id}"), data.properties)?
                 }
                 TransferHandoff::RowLocations { data, layout, .. } => {
                     // The transfer handoff is the materialized table-operator

@@ -312,6 +312,7 @@ pub(super) async fn collect_full_rows_handoff(
         input_row_hint,
         !filters.is_empty(),
         reservation,
+        Arc::clone(plan.properties()),
     ))
 }
 

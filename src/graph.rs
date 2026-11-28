@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use datafusion::common::Result;
+use datafusion::common::{NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::JoinType;
@@ -137,7 +137,8 @@ impl<'a> GraphBuilder<'a> {
         let children = plan.children();
         // Physical wrappers that leave column identity unchanged are
         // transparent to transfer analysis.
-        if children.len() == 1 && is_identity_wrapper(plan.name()) {
+        // Filtering below a limit or a bounded sort can change which rows survive.
+        if children.len() == 1 && plan.fetch().is_none() && is_identity_wrapper(plan.name()) {
             path.push(0);
             let lineage = self.analyze(children[0], path)?;
             path.pop();
@@ -159,7 +160,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(vec![None; plan.schema().fields().len()])
     }
 
-    /// Connect the table operators participating in an inner hash join.
+    /// Connect the table operators participating in an inner or semi hash join.
     ///
     /// All equality keys between the same pair remain one composite edge; they
     /// must travel together to preserve tuple membership. Outer joins and keys
@@ -177,7 +178,13 @@ impl<'a> GraphBuilder<'a> {
         let right_lineage = self.analyze(join.right(), path)?;
         path.pop();
 
-        if join.join_type() != &JoinType::Inner {
+        // Membership filters discard NULLs. A null-safe equality can match
+        // two NULL keys, so keep this join outside the transfer graph.
+        if !matches!(
+            join.join_type(),
+            JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
+        ) || join.null_equality() != NullEquality::NullEqualsNothing
+        {
             return Ok(vec![None; join.schema().fields().len()]);
         }
 
@@ -231,8 +238,16 @@ impl<'a> GraphBuilder<'a> {
                 }),
         );
 
-        let mut output_lineage = left_lineage;
-        output_lineage.extend(right_lineage);
+        let mut output_lineage = match join.join_type() {
+            JoinType::LeftSemi => left_lineage,
+            JoinType::RightSemi => right_lineage,
+            JoinType::Inner => {
+                let mut columns = left_lineage;
+                columns.extend(right_lineage);
+                columns
+            }
+            _ => unreachable!("only equality-matched joins are admitted above"),
+        };
         if let Some(projection) = join.projection.as_deref() {
             output_lineage = projection
                 .iter()
@@ -312,8 +327,6 @@ fn is_identity_wrapper(name: &str) -> bool {
             | "CoalescePartitionsExec"
             | "CooperativeExec"
             | "FilterExec"
-            | "GlobalLimitExec"
-            | "LocalLimitExec"
             | "OutputRequirementExec"
             | "RepartitionExec"
             | "SortExec"
