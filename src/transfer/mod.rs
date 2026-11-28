@@ -455,6 +455,11 @@ impl BloomTransferEngine {
             // An empty input makes its inner-join subtree empty, so scanning
             // pending destinations cannot improve formal execution.
             if source_rows == 0 {
+                if let Some(plan) =
+                    inspection::collapse_empty_join(&transfer_plan, &graph.tables[source].path)?
+                {
+                    return Ok((plan, true));
+                }
                 for table in &mut tables {
                     table.pending_filters.clear();
                     table.applied_filter_count = 0;
