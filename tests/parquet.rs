@@ -18,7 +18,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
-use datafusion_bloom::{BloomConfig, install_bloom};
+use datafusion_bloom::{BloomConfig, ParquetMembershipPlacement, install_bloom};
 use tempfile::TempDir;
 
 fn schema(value_name: &str) -> SchemaRef {
@@ -1014,5 +1014,246 @@ async fn direct_singleton_membership_uses_native_parquet_equality() -> Result<()
         ]
         .join("\n")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_preserves_duplicate_heavy_filtered_joins() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let large = write_table(
+        &directory,
+        "large.parquet",
+        "payload",
+        (0..10_000).collect(),
+        vec!["large"; 10_000],
+    )?;
+    let duplicate = write_table(
+        &directory,
+        "duplicate.parquet",
+        "payload",
+        (0..1_000).map(|i| i % 10).collect(),
+        vec!["duplicate"; 1_000],
+    )?;
+    let selective = write_table(
+        &directory,
+        "selective.parquet",
+        "payload",
+        (0..10).collect(),
+        vec!["selective"; 10],
+    )?;
+    let mut expected = None;
+    for bloom in [false, true] {
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(4))
+            .build();
+        let state = if bloom {
+            install_bloom(
+                state,
+                BloomConfig {
+                    excitation_threshold: 1.01,
+                    ..BloomConfig::default()
+                }
+                .with_all_bounded_sources(),
+            )?
+        } else {
+            state
+        };
+        let context = SessionContext::new_with_state(state);
+        for (name, path) in [("large", &large), ("dup", &duplicate), ("sel", &selective)] {
+            context
+                .register_parquet(name, path, ParquetReadOptions::default())
+                .await?;
+        }
+        let result = context
+            .sql("SELECT count(*) AS n, sum(l.id) AS total FROM large l JOIN dup d ON l.id=d.id JOIN sel s ON s.id=l.id")
+            .await?
+            .collect()
+            .await?;
+        let result = batches_to_sort_string(&result);
+        if let Some(expected) = &expected {
+            assert_eq!(&result, expected);
+        } else {
+            assert!(result.contains("1000"));
+            assert!(result.contains("4500"));
+            expected = Some(result);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn membership_placement_preserves_nullable_joins_at_different_selectivities() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("flag", DataType::Int64, false),
+    ]));
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let left = RecordBatch::try_new(
+        left_schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..2048)),
+            Arc::new(Int64Array::from_iter_values((0..2048).map(|id| id % 64))),
+        ],
+    )?;
+    let right = RecordBatch::try_new(
+        right_schema,
+        vec![
+            Arc::new(Int64Array::from_iter(
+                (0..65536).map(|id| (id % 17 != 0).then_some(id % 4096)),
+            )),
+            Arc::new(Int64Array::from_iter(
+                (0..65536).map(|id| (id % 13 != 0).then_some(id % 37)),
+            )),
+        ],
+    )?;
+    let left_path = directory.path().join("left.parquet");
+    let right_path = directory.path().join("right.parquet");
+    write_batch(&left_path, &left)?;
+    write_batch(&right_path, &right)?;
+
+    // Both cases exceed the native-IN cutoff. One retains enough rows for
+    // adaptive Arrow filtering; the other exercises highly selective scans.
+    for condition in ["l.flag % 4 = 0", "l.flag = 0"] {
+        let sql = format!(
+            "SELECT COUNT(*) AS n, SUM(r.value) AS total FROM left_table l \
+             JOIN right_table r ON l.id = r.id WHERE {condition}"
+        );
+        let mut expected = None;
+        for placement in [
+            None,
+            Some(ParquetMembershipPlacement::Reader),
+            Some(ParquetMembershipPlacement::PostScan),
+            Some(ParquetMembershipPlacement::Adaptive),
+        ] {
+            let mut session_config = SessionConfig::new().with_target_partitions(2);
+            session_config
+                .options_mut()
+                .execution
+                .parquet
+                .pushdown_filters = true;
+            let mut state = SessionStateBuilder::new_with_default_features()
+                .with_config(session_config)
+                .build();
+            if let Some(placement) = placement {
+                state = install_bloom(
+                    state,
+                    BloomConfig {
+                        parquet_membership_placement: placement,
+                        excitation_threshold: 1.01,
+                        ..BloomConfig::default().with_all_bounded_sources()
+                    },
+                )?;
+            }
+            let context = SessionContext::new_with_state(state);
+            for (name, path) in [("left_table", &left_path), ("right_table", &right_path)] {
+                context
+                    .register_parquet(name, path.to_string_lossy(), ParquetReadOptions::default())
+                    .await?;
+            }
+            let batches = context.sql(&sql).await?.collect().await?;
+            let actual = batches_to_sort_string(&batches);
+            if let Some(expected) = &expected {
+                assert_eq!(
+                    &actual, expected,
+                    "condition={condition}, placement={placement:?}"
+                );
+            } else {
+                expected = Some(actual);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_partition_properties_survive_formal_execution() -> Result<()> {
+    use datafusion::physical_expr::Partitioning;
+    fn check_collections(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let is_collection = plan.downcast_ref::<DataSourceExec>().is_some()
+            && format!("{}", displayable(plan.as_ref()).one_line()).contains("BloomCollection");
+        if is_collection {
+            assert!(
+                matches!(
+                    plan.properties().output_partitioning(),
+                    Partitioning::Hash(_, 4)
+                ),
+                "materialized hash partitioning was lost: {}",
+                displayable(plan.as_ref()).one_line()
+            );
+        }
+        usize::from(is_collection)
+            + plan
+                .children()
+                .into_iter()
+                .map(check_collections)
+                .sum::<usize>()
+    }
+    let directory = tempfile::tempdir()?;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(
+            (0..1500)
+                .map(|i| (i % 97 != 0).then_some(i % 11))
+                .collect::<Vec<_>>(),
+        ))],
+    )?;
+    let path = directory.path().join("keys.parquet");
+    write_batch(&path, &batch)?;
+    let mut expected = None;
+    for bloom in [false, true] {
+        let mut config = SessionConfig::new().with_target_partitions(4);
+        config
+            .options_mut()
+            .optimizer
+            .enable_join_dynamic_filter_pushdown = false;
+        config
+            .options_mut()
+            .optimizer
+            .hash_join_single_partition_threshold = 0;
+        config
+            .options_mut()
+            .optimizer
+            .hash_join_single_partition_threshold_rows = 0;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(config)
+            .build();
+        let state = if bloom {
+            install_bloom(
+                state,
+                BloomConfig {
+                    excitation_threshold: 1.01,
+                    ..BloomConfig::default()
+                }
+                .with_all_bounded_sources(),
+            )?
+        } else {
+            state
+        };
+        let context = SessionContext::new_with_state(state);
+        for name in ["l", "r"] {
+            context
+                .register_parquet(name, path.to_str().unwrap(), ParquetReadOptions::default())
+                .await?;
+        }
+        let plan = context
+            .sql("SELECT l.id, count(*) AS n FROM l JOIN r ON l.id=r.id WHERE l.id<5 GROUP BY l.id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        if bloom {
+            assert!(check_collections(&plan) > 0);
+        }
+        let output = batches_to_sort_string(&collect(plan, context.task_ctx()).await?);
+        if let Some(expected) = &expected {
+            assert_eq!(&output, expected);
+        } else {
+            expected = Some(output);
+        }
+    }
     Ok(())
 }
