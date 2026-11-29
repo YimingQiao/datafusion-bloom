@@ -240,10 +240,9 @@ the source capabilities and resulting physical plan differ from Parquet.
 the executed baseline and Bloom physical-plan metrics after timing; formatting
 those metrics is deliberately outside the measured interval. `--show-plan`
 prints fresh physical plans, and `--plan-only` performs no formal query
-execution. `--no-safe-join-reordering` keeps DataFusion's original join tree and
-hash join build/probe choices. Use it with `--excitation-threshold 0.9`,
-`--filter-cost-rows-per-ms 0`, and `--utf8view` for the frozen single-node
-evaluation configuration.
+execution. `--no-safe-join-reordering` disables structural join reordering.
+The frozen single-node evaluation used `--excitation-threshold 0.9`,
+`--filter-cost-rows-per-ms 0`, and `--utf8view`.
 
 Every timed run materializes the complete Arrow output and verifies an
 order-independent fingerprint containing row count, two independent sums, and

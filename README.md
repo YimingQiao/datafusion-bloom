@@ -49,7 +49,10 @@ and runs its stock joins, aggregates, exchanges, and output operators.
 After transfer, SafeSubjoin rebuilds unsafe orders in eligible acyclic
 inner-equijoin scopes directly from a valid join tree. It uses handoff
 cardinalities to select build sides. Set `safe_join_reordering` to `false`
-to preserve DataFusion's join tree and build/probe choices.
+to keep the native join tree. FullRows balances a lone populated collection
+partition, and a later pass may redistribute probe batches after a join or
+filter has changed the distribution. The latter also supports building on a
+small handoff for eligible count-only joins.
 
 ## What Bloom adds
 

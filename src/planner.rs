@@ -115,24 +115,34 @@ impl QueryPlanner for BloomQueryPlanner {
             }
             Err(error) => return Err(error),
         };
-        if !changed {
-            return if self.config.reoptimize {
-                default_planner.optimize_physical_plan(rewritten, session_state, |_, _| {})
-            } else {
-                Ok(rewritten)
-            };
+        let has_handoff = !Arc::ptr_eq(&rewritten, &formal_plan);
+        let finalized = if changed {
+            // Restore distributions and dynamic filters after SafeSubjoin.
+            let rules = session_state
+                .physical_optimizers()
+                .iter()
+                .filter(|rule| rule.name() != "join_selection")
+                .cloned()
+                .collect();
+            let state = SessionStateBuilder::new_from_existing(session_state.clone())
+                .with_physical_optimizer_rules(rules)
+                .build();
+            default_planner.optimize_physical_plan(rewritten, &state, |_, _| {})
+        } else if self.config.reoptimize {
+            default_planner.optimize_physical_plan(rewritten, session_state, |_, _| {})
+        } else {
+            Ok(rewritten)
+        }?;
+        if !has_handoff {
+            return Ok(finalized);
         }
-        // Restore distributions and dynamic filters after a structural rewrite.
-        // Retain the build/probe choices made using the handoff cardinalities.
-        let rules = session_state
-            .physical_optimizers()
-            .iter()
-            .filter(|rule| rule.name() != "join_selection")
-            .cloned()
-            .collect();
-        let state = SessionStateBuilder::new_from_existing(session_state.clone())
-            .with_physical_optimizer_rules(rules)
-            .build();
-        default_planner.optimize_physical_plan(rewritten, &state, |_, _| {})
+        crate::transfer::balance_join_probes(
+            finalized,
+            session_state
+                .config()
+                .options()
+                .optimizer
+                .hash_join_single_partition_threshold,
+        )
     }
 }

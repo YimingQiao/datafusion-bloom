@@ -88,6 +88,7 @@ mod inspection;
 mod join_order;
 pub(crate) use inspection::contains_scalar_subquery;
 use inspection::*;
+pub(crate) use join_order::balance_join_probes;
 mod materialization;
 mod membership;
 use membership::*;

@@ -1,7 +1,10 @@
 //! Repair unsafe inner subjoins after predicate transfer.
 use super::{Arc, ExecutionPlan, Result};
 
+mod probe;
 mod safe_join;
+
+pub(crate) use probe::balance_join_probes;
 
 pub(super) fn has_join_chain(root: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     use datafusion::common::tree_node::TreeNode;
