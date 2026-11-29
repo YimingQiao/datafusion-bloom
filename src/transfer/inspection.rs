@@ -33,7 +33,7 @@ pub(super) fn source_rows(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>
     Ok(Some(total))
 }
 
-pub(super) fn contains_scalar_subquery(plan: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn contains_scalar_subquery(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<ScalarSubqueryExec>().is_some()
         || plan.children().into_iter().any(contains_scalar_subquery)
 }

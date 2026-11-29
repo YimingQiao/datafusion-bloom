@@ -59,10 +59,20 @@ impl QueryPlanner for BloomQueryPlanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let default_planner = DefaultPhysicalPlanner::default();
 
-        if !self.config.enabled {
-            return default_planner
-                .create_physical_plan(logical_plan, session)
-                .await;
+        let formal_plan = default_planner
+            .create_physical_plan(logical_plan, session)
+            .await?;
+        if !self.config.enabled
+            || !crate::graph::contains_hash_join(&formal_plan)
+            || crate::transfer::contains_scalar_subquery(&formal_plan)
+        {
+            return Ok(formal_plan);
+        }
+
+        // A threshold above one explicitly requests transfer on unchanged inputs.
+        if self.config.excitation_threshold <= 1.0 && crate::graph::native_single_join(&formal_plan)
+        {
+            return Ok(formal_plan);
         }
 
         let Some(session_state) = session.as_any().downcast_ref::<SessionState>() else {
@@ -83,9 +93,6 @@ impl QueryPlanner for BloomQueryPlanner {
 
         let p0 = default_planner
             .create_physical_plan(logical_plan, &p0_state)
-            .await?;
-        let formal_plan = default_planner
-            .create_physical_plan(logical_plan, session)
             .await?;
         let transfer = BloomTransferEngine::new(
             self.config.clone(),

@@ -86,6 +86,7 @@ use handoff::{
 };
 mod inspection;
 mod join_order;
+pub(crate) use inspection::contains_scalar_subquery;
 use inspection::*;
 mod materialization;
 mod membership;
