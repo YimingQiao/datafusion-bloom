@@ -109,12 +109,60 @@ pub(super) async fn sample_table(
     {
         return Ok(Some(sample));
     }
-    let sampled_plan = reset_plan_states(sampled_plan)?;
-    let partitions = collect_partitioned(Arc::clone(&sampled_plan), context).await?;
-    let output_rows = count_rows(&partitions);
+    let (partitions, output_rows, filter_compute_ms) =
+        collect_sample(sampled_plan, context).await?;
     let mut sample = SampledTable::from_source_sample(partitions, input_rows, output_rows);
-    sample.filter_compute_ms = sampled_filter_compute_ns(&sampled_plan) as f64 / 1_000_000.0;
+    sample.filter_compute_ms = filter_compute_ms;
     Ok(Some(sample))
+}
+
+async fn collect_sample(
+    plan: Arc<dyn ExecutionPlan>,
+    context: Arc<TaskContext>,
+) -> Result<(Vec<Vec<RecordBatch>>, usize, f64)> {
+    let plan = reset_plan_states(plan)?;
+    let partitions = collect_partitioned(Arc::clone(&plan), context).await?;
+    let output_rows = count_rows(&partitions);
+    let filter_compute_ms = sampled_filter_compute_ns(&plan) as f64 / 1_000_000.0;
+    Ok((partitions, output_rows, filter_compute_ms))
+}
+
+fn local_parquet_source(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<(&FileScanConfig, &ParquetSource)> {
+    let exec = plan.downcast_ref::<DataSourceExec>()?;
+    let config = exec.data_source().downcast_ref::<FileScanConfig>()?;
+    if !config.object_store_url.as_str().starts_with("file:") {
+        return None;
+    }
+    let parquet = config.file_source().downcast_ref::<ParquetSource>()?;
+    Some((config, parquet))
+}
+
+fn sample_parquet_reader(source: &ParquetSource) -> ParquetSource {
+    let mut reader = ParquetSource::new(source.table_schema().clone())
+        .with_table_parquet_options(source.table_parquet_options().clone());
+    if let Some(factory) = source.parquet_file_reader_factory() {
+        reader = reader.with_parquet_file_reader_factory(Arc::clone(factory));
+    }
+    reader
+}
+
+fn sample_parquet_scan(
+    original: &FileScanConfig,
+    reader: Arc<dyn FileSource>,
+    files: Vec<datafusion_datasource::PartitionedFile>,
+) -> FileScanConfigBuilder {
+    FileScanConfigBuilder::from(original.clone())
+        .with_source(reader)
+        .with_file_groups(
+            files
+                .into_iter()
+                .map(|file| FileGroup::new(vec![file]))
+                .collect(),
+        )
+        .with_limit(None)
+        .with_preserve_order(true)
 }
 
 /// Native FilterExec timers exclude input polling, and therefore sample I/O.
@@ -152,18 +200,9 @@ async fn prepared_parquet_sample(
     parquet_layouts: &ParquetLayoutCache,
     context: Arc<TaskContext>,
 ) -> Result<Option<(Arc<dyn ExecutionPlan>, usize)>> {
-    let Some(source_exec) = source_plan.downcast_ref::<DataSourceExec>() else {
+    let Some((base, parquet_source)) = local_parquet_source(source_plan) else {
         return Ok(None);
     };
-    let Some(base) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
-        return Ok(None);
-    };
-    let Some(parquet_source) = base.file_source().downcast_ref::<ParquetSource>() else {
-        return Ok(None);
-    };
-    if !base.object_store_url.as_str().starts_with("file:") {
-        return Ok(None);
-    }
 
     let source_schema = parquet_source.table_schema().table_schema();
     let predicate = parquet_source.filter();
@@ -198,23 +237,9 @@ async fn prepared_parquet_sample(
                     "Bloom prepared sample has no source files".to_string(),
                 ));
             }
-            let mut full_parquet = ParquetSource::new(parquet_source.table_schema().clone())
-                .with_table_parquet_options(parquet_source.table_parquet_options().clone());
-            if let Some(factory) = parquet_source.parquet_file_reader_factory() {
-                full_parquet = full_parquet.with_parquet_file_reader_factory(Arc::clone(factory));
-            }
-            let full_source: Arc<dyn FileSource> = Arc::new(full_parquet);
-            let full_config = FileScanConfigBuilder::from(base.clone())
-                .with_source(full_source)
-                .with_file_groups(
-                    files
-                        .into_iter()
-                        .map(|file| FileGroup::new(vec![file]))
-                        .collect(),
-                )
+            let reader = Arc::new(sample_parquet_reader(parquet_source));
+            let full_config = sample_parquet_scan(base, reader, files)
                 .with_projection_indices(columns.clone())?
-                .with_limit(None)
-                .with_preserve_order(true)
                 .build();
             let full_plan = DataSourceExec::from_data_source(full_config);
             let schema = full_plan.schema();

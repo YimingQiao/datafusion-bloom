@@ -126,14 +126,14 @@ pub(super) async fn compact_handoff(
     context: &TaskContext,
     log_steps: bool,
 ) -> Result<()> {
-    if runtime.applied_filter_count == runtime.pending_filters.len() {
+    if runtime.unapplied_filters().is_empty() {
         return Ok(());
     }
     let started = Instant::now();
-    let filters = runtime.pending_filters[runtime.applied_filter_count..].to_vec();
+    let filters = runtime.unapplied_filters().to_vec();
     // Drop slices of the old handoff before compaction. Even a no-op filter
     // advances the applied-filter prefix used by cached sample masks.
-    runtime.sample = None;
+    runtime.discard_sample();
     let handoff = runtime
         .handoff
         .as_mut()
@@ -186,7 +186,6 @@ pub(super) async fn compact_handoff(
     if data.row_count < original_rows {
         data.generation += 1;
     }
-    runtime.applied_filter_count = runtime.pending_filters.len();
     if log_steps {
         eprintln!(
             "  [compact] input_rows={} output_rows={} workers={} elapsed_ms={:.3}",
@@ -196,42 +195,8 @@ pub(super) async fn compact_handoff(
             started.elapsed().as_secs_f64() * 1000.0,
         );
     }
+    runtime.mark_filters_applied();
     Ok(())
-}
-
-/// Keep at most the strongest known lineage restriction for a given key
-/// vector. Replacing an applied restriction reopens the handoff for compaction.
-pub(super) fn install_cascade_filter(runtime: &mut TableRuntime, incoming: CascadeFilter) -> bool {
-    for (index, existing) in runtime.pending_filters.iter_mut().enumerate() {
-        if !same_probe_columns(&existing.keys, &incoming.keys) {
-            continue;
-        }
-        if incoming.lineage.is_subset_of(&existing.lineage) {
-            return false;
-        }
-        if let Some(key) = incoming.filter.exact_singleton()
-            && existing.filter.exact_singleton() == Some(key)
-        {
-            if existing.lineage.is_subset_of(&incoming.lineage) {
-                existing.lineage = incoming.lineage;
-            }
-            // Propagate new provenance without reopening an identical probe.
-            return true;
-        }
-        if existing.lineage.is_subset_of(&incoming.lineage) {
-            *existing = incoming;
-            // Replacing an already-applied filter adds a stronger pending step.
-            runtime.applied_filter_count = runtime.applied_filter_count.min(index);
-            // Rebuilt Bloom filters can have different false positives, so
-            // a replacement cannot reuse the previous joint sample mask.
-            if let Some(sample) = runtime.sample.as_mut() {
-                sample.invalidate_filter_results();
-            }
-            return true;
-        }
-    }
-    runtime.pending_filters.push(incoming);
-    true
 }
 
 /// A previous filter on the identical ordered key vector covers all current
@@ -821,7 +786,7 @@ fn estimate_handoff_rows(
         DataFusionError::Internal("Bloom handoff estimate without data".to_string())
     })?;
     let rows = handoff.row_count();
-    let filters = &runtime.pending_filters[runtime.applied_filter_count..];
+    let filters = runtime.unapplied_filters();
     if filters.is_empty() {
         return Ok(rows as f64);
     }

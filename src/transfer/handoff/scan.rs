@@ -258,28 +258,10 @@ pub(in crate::transfer) fn predicate_is_small_integer_set(
     false
 }
 
-pub(super) fn transfer_scan_plan(
-    plan: Arc<dyn ExecutionPlan>,
-    filters: &[CascadeFilter],
-    context: &TaskContext,
-    parquet_membership_placement: ParquetMembershipPlacement,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    transfer_scan_plan_impl(plan, filters, context, parquet_membership_placement)
-}
-
-pub(in crate::transfer) fn formal_transfer_scan_plan(
-    plan: Arc<dyn ExecutionPlan>,
-    filters: &[CascadeFilter],
-    context: &TaskContext,
-    parquet_membership_placement: ParquetMembershipPlacement,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    transfer_scan_plan_impl(plan, filters, context, parquet_membership_placement)
-}
-
 /// Add only Bloom's incremental predicates to an already optimized P0 tree.
 /// Existing local predicates retain their meaning and placement; the configured
 /// membership placement controls whether new predicates enter the Parquet reader.
-fn transfer_scan_plan_impl(
+pub(in crate::transfer) fn transfer_scan_plan(
     plan: Arc<dyn ExecutionPlan>,
     filters: &[CascadeFilter],
     context: &TaskContext,
@@ -510,16 +492,7 @@ fn integer_pruning_predicates(
                 Arc::new(Literal::new(minimum)),
             )) as Arc<dyn PhysicalExpr>);
         } else {
-            bounds.push(Arc::new(BinaryExpr::new(
-                Arc::clone(key),
-                Operator::GtEq,
-                Arc::new(Literal::new(minimum)),
-            )) as Arc<dyn PhysicalExpr>);
-            bounds.push(Arc::new(BinaryExpr::new(
-                Arc::clone(key),
-                Operator::LtEq,
-                Arc::new(Literal::new(maximum)),
-            )) as Arc<dyn PhysicalExpr>);
+            extend_range_predicates(&mut bounds, key, &minimum, &maximum);
         }
     }
     Ok(bounds)
@@ -577,33 +550,39 @@ fn post_scan_pruning_predicates(
         else {
             continue;
         };
-        let values: Vec<_> = list
+        let mut values = list
             .list()
             .iter()
             .filter_map(|value| value.downcast_ref::<Literal>())
             .map(Literal::value)
-            .filter(|value| !value.is_null())
-            .collect();
-        let Some(&first) = values.first() else {
+            .filter(|value| !value.is_null());
+        let Some(first) = values.next() else {
             continue;
         };
-        let minimum = values
-            .iter()
-            .copied()
-            .fold(first, |a, b| if b < a { b } else { a });
-        let maximum = values
-            .iter()
-            .copied()
-            .fold(first, |a, b| if b > a { b } else { a });
-        for (operator, value) in [(Operator::GtEq, minimum), (Operator::LtEq, maximum)] {
-            bounds.push(Arc::new(BinaryExpr::new(
-                Arc::clone(list.expr()),
-                operator,
-                Arc::new(Literal::new(value.clone())),
-            )));
-        }
+        let (minimum, maximum) = values.fold((first, first), |(minimum, maximum), value| {
+            (
+                if value < minimum { value } else { minimum },
+                if value > maximum { value } else { maximum },
+            )
+        });
+        extend_range_predicates(&mut bounds, list.expr(), minimum, maximum);
     }
     Ok(bounds)
+}
+
+fn extend_range_predicates(
+    predicates: &mut Vec<Arc<dyn PhysicalExpr>>,
+    key: &Arc<dyn PhysicalExpr>,
+    minimum: &ScalarValue,
+    maximum: &ScalarValue,
+) {
+    for (operator, value) in [(Operator::GtEq, minimum), (Operator::LtEq, maximum)] {
+        predicates.push(Arc::new(BinaryExpr::new(
+            Arc::clone(key),
+            operator,
+            Arc::new(Literal::new(value.clone())),
+        )));
+    }
 }
 
 /// Push predicates supplied by Bloom through an already optimized P0 plan
@@ -620,27 +599,18 @@ fn push_incremental_filters(
     // modes. Predicates can still be routed through projections and grouping
     // aggregates before reaching this boundary.
     if node.downcast_ref::<DataSourceExec>().is_some() && !parent_predicates.is_empty() {
-        if config.execution.parquet.pushdown_filters {
-            // Put Bloom's predicates immediately above the source, below P0's
-            // local FilterExec nodes. DataFusion preserves this conjunction
-            // order when building a Parquet RowFilter, so cheap membership is
-            // evaluated before filter-only string columns are decoded.
-            // Exact integer bounds are a separate storage hint: membership is
-            // the semantic row filter, while equality can prune Parquet pages
-            // and row groups before either predicate is evaluated.
-            let pruning_predicates =
-                integer_pruning_predicates(&parent_predicates, node.schema().as_ref())?;
-            let bounded = sequential_filter_plan(Arc::clone(node), pruning_predicates)?;
-            let filter = sequential_filter_plan(bounded, parent_predicates.iter().cloned())?;
-            return Ok(FilterPushdownPropagation {
-                filters: vec![PushedDown::Yes; parent_predicates.len()],
-                updated_node: Some(filter),
-            });
-        }
-        let pruning_predicates =
-            post_scan_pruning_predicates(&parent_predicates, node.schema().as_ref())?;
+        let reader_membership = config.execution.parquet.pushdown_filters;
+        let pruning_predicates = if reader_membership {
+            integer_pruning_predicates(&parent_predicates, node.schema().as_ref())?
+        } else {
+            post_scan_pruning_predicates(&parent_predicates, node.schema().as_ref())?
+        };
         let bounded = sequential_filter_plan(Arc::clone(node), pruning_predicates)?;
-        let input = Arc::new(BloomScanBoundaryExec::new(bounded)) as Arc<dyn ExecutionPlan>;
+        let input = if reader_membership {
+            bounded
+        } else {
+            Arc::new(BloomScanBoundaryExec::new(bounded))
+        };
         let filter = sequential_filter_plan(input, parent_predicates.iter().cloned())?;
         return Ok(FilterPushdownPropagation {
             filters: vec![PushedDown::Yes; parent_predicates.len()],

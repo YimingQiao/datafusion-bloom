@@ -81,8 +81,8 @@ use crate::lineage::{LineageSnapshot, LineageTracker};
 // facts back into the propagation scheduler above.
 mod handoff;
 use handoff::{
-    collect_transfer_handoff, ensure_transfer_handoff, formal_transfer_scan_plan,
-    materialization_widths, required_join_columns, strip_verified_local_filters,
+    collect_table_handoff, ensure_transfer_handoff, publish_handoff, required_join_columns,
+    transfer_scan_plan,
 };
 mod inspection;
 mod join_order;
@@ -103,6 +103,12 @@ use sampling::{SampledTable, SamplingOptions, sample_table};
 
 pub(crate) use parquet_layout::ParquetLayoutCache;
 pub(crate) use sample_cache::PreparedSampleCache;
+
+pub(crate) enum TransferPlan {
+    Native,
+    Reduced(Arc<dyn ExecutionPlan>),
+    Reordered(Arc<dyn ExecutionPlan>),
+}
 
 const HASH_SEED: u64 = 0x424c_4f4f_4d44_4631;
 
@@ -264,6 +270,67 @@ struct TableRuntime {
 }
 
 impl TableRuntime {
+    fn unapplied_filters(&self) -> &[CascadeFilter] {
+        &self.pending_filters[self.applied_filter_count..]
+    }
+
+    fn clear_filters(&mut self) {
+        self.pending_filters.clear();
+        self.applied_filter_count = 0;
+        self.discard_sample();
+    }
+
+    fn commit_handoff(&mut self, handoff: TransferHandoff) {
+        self.handoff = Some(handoff);
+        self.mark_filters_applied();
+        self.local_filter_ms = 0.0;
+        // Future estimates describe the materialized rows.
+        self.discard_sample();
+    }
+
+    fn discard_sample(&mut self) {
+        self.sample = None;
+    }
+
+    fn mark_filters_applied(&mut self) {
+        self.applied_filter_count = self.pending_filters.len();
+    }
+
+    /// Keep at most the strongest known lineage restriction for a given key
+    /// vector. Replacing an applied restriction reopens the handoff for compaction.
+    fn install_filter(&mut self, incoming: CascadeFilter) -> bool {
+        for (index, existing) in self.pending_filters.iter_mut().enumerate() {
+            if !same_probe_columns(&existing.keys, &incoming.keys) {
+                continue;
+            }
+            if incoming.lineage.is_subset_of(&existing.lineage) {
+                return false;
+            }
+            if let Some(key) = incoming.filter.exact_singleton()
+                && existing.filter.exact_singleton() == Some(key)
+            {
+                if existing.lineage.is_subset_of(&incoming.lineage) {
+                    existing.lineage = incoming.lineage;
+                }
+                // Propagate new provenance without reopening an identical probe.
+                return true;
+            }
+            if existing.lineage.is_subset_of(&incoming.lineage) {
+                *existing = incoming;
+                // Replacing an already-applied filter adds a stronger pending step.
+                self.applied_filter_count = self.applied_filter_count.min(index);
+                // Rebuilt Bloom filters can have different false positives, so
+                // a replacement cannot reuse the previous joint sample mask.
+                if let Some(sample) = self.sample.as_mut() {
+                    sample.invalidate_filter_results();
+                }
+                return true;
+            }
+        }
+        self.pending_filters.push(incoming);
+        true
+    }
+
     fn scheduling_score(&self, rows_per_ms: f64) -> f64 {
         2.0 * self.estimated_rows + rows_per_ms * self.local_filter_ms
     }
@@ -272,7 +339,6 @@ impl TableRuntime {
 /// Runtime services owned by the handoff/materialization layer. Keeping these
 /// together makes the scheduler submit table facts without embedding storage
 /// policy in its propagation decisions.
-#[derive(Clone)]
 struct HandoffServices {
     policy: HandoffPolicy,
     parquet_membership_placement: ParquetMembershipPlacement,
@@ -282,17 +348,6 @@ struct HandoffServices {
     log_steps: bool,
     parquet_layouts: Arc<ParquetLayoutCache>,
     context: Arc<TaskContext>,
-}
-
-struct HandoffRequest<'a> {
-    table: &'a BloomTable,
-    filters: &'a [CascadeFilter],
-    required_columns: &'a [usize],
-    input_row_hint: usize,
-    locally_filtered_rows: usize,
-    expected_rows: usize,
-    full_row_width: usize,
-    transfer_row_width: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -339,7 +394,7 @@ impl BloomTransferEngine {
         transfer_plan: Arc<dyn ExecutionPlan>,
         formal_plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
-    ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
+    ) -> Result<TransferPlan> {
         let transfer_started = Instant::now();
         // Scalar-subquery expressions are populated by ScalarSubqueryExec at
         // formal execution time. Executing one of its descendants as an
@@ -349,10 +404,10 @@ impl BloomTransferEngine {
             if self.config.log_transfer_steps {
                 eprintln!("[Bloom] scope skipped: scalar_subquery_dependency");
             }
-            return Ok((formal_plan, false));
+            return Ok(TransferPlan::Native);
         }
         let Some(graph) = BloomGraph::build(&transfer_plan, &self.config)? else {
-            return Ok((formal_plan, false));
+            return Ok(TransferPlan::Native);
         };
         let initialize_started = Instant::now();
         let mut tables = initialize_tables(
@@ -490,11 +545,10 @@ impl BloomTransferEngine {
                     &graph.tables[source].path,
                     &handoff_services.context,
                 )? {
-                    return Ok((plan, false));
+                    return Ok(TransferPlan::Reduced(plan));
                 }
                 for table in &mut tables {
-                    table.pending_filters.clear();
-                    table.applied_filter_count = 0;
+                    table.clear_filters();
                 }
                 if self.config.log_transfer_steps {
                     eprintln!("  [empty] source={} stop transfer", source);
@@ -584,7 +638,7 @@ impl BloomTransferEngine {
                 }
                 // A physical no-op still carries new lineage and must refresh
                 // destination estimates and eligibility just like any transfer.
-                if all_pass || install_cascade_filter(&mut tables[destination], cascade) {
+                if all_pass || tables[destination].install_filter(cascade) {
                     affected
                         .entry(activation.edge.destination)
                         .or_insert_with(|| activation.edge.clone());
@@ -663,7 +717,7 @@ impl BloomTransferEngine {
         mut tables: Vec<TableRuntime>,
         services: &HandoffServices,
         random_state: &RandomState,
-    ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
+    ) -> Result<TransferPlan> {
         let mut retained_handoff_ids = vec![];
         let mut direct_handoff_ids = vec![];
         for (id, table) in tables.iter().enumerate() {
@@ -700,10 +754,10 @@ impl BloomTransferEngine {
             if self.config.log_transfer_steps {
                 eprintln!("[Bloom] handoff skipped: native_first_hop_coverage");
             }
-            return Ok((formal_plan, false));
+            return Ok(TransferPlan::Native);
         }
         if retained_handoff_ids.is_empty() && direct_handoff_ids.is_empty() {
-            return Ok((formal_plan, false));
+            return Ok(TransferPlan::Native);
         }
 
         // Composite destinations have exact filters already but cannot use a
@@ -713,45 +767,22 @@ impl BloomTransferEngine {
             .iter()
             .copied()
             .filter(|&id| tables[id].handoff.is_none())
-            .map(|id| -> Result<_> {
-                let filters = tables[id].pending_filters.clone();
-                let input_row_hint = tables[id].initial_estimate.ceil() as usize;
-                let required_columns = required_join_columns(graph, id)?;
-                let (full_row_width, transfer_row_width) = materialization_widths(
-                    services.policy,
-                    tables[id]
-                        .sample
-                        .as_ref()
-                        .map(|sample| sample.partitions.as_slice()),
-                    graph.tables[id].plan.schema().as_ref(),
-                    &required_columns,
-                );
-                let table = graph.tables[id].clone();
-                let locally_filtered_rows = tables[id].initial_estimate.ceil() as usize;
-                let expected_rows = tables[id].estimated_rows.ceil() as usize;
-                let services = services.clone();
-                Ok(async move {
-                    let handoff = collect_transfer_handoff(
-                        HandoffRequest {
-                            table: &table,
-                            filters: &filters,
-                            required_columns: &required_columns,
-                            input_row_hint,
-                            locally_filtered_rows,
-                            expected_rows,
-                            full_row_width,
-                            transfer_row_width,
-                        },
-                        &services,
+            .map(|id| {
+                let runtime = &tables[id];
+                async move {
+                    let required_columns = required_join_columns(graph, id)?;
+                    let handoff = collect_table_handoff(
+                        &graph.tables[id],
+                        runtime,
+                        &required_columns,
+                        services,
                     )
                     .await?;
-                    Ok::<_, DataFusionError>((id, handoff, filters.len()))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for (id, handoff, applied_filters) in try_join_all(jobs).await? {
-            tables[id].handoff = Some(handoff);
-            tables[id].applied_filter_count = applied_filters;
+                    Ok::<_, DataFusionError>((id, handoff))
+                }
+            });
+        for (id, handoff) in try_join_all(jobs).await? {
+            tables[id].commit_handoff(handoff);
         }
 
         if self.config.log_transfer_steps {
@@ -794,45 +825,12 @@ impl BloomTransferEngine {
             let Some(handoff) = tables[id].handoff.take() else {
                 return internal_err!("missing Bloom materialization for table {id}");
             };
-            let replacement = match handoff {
-                TransferHandoff::FullRows(mut data) => {
-                    let reservation = data.reservation.take().ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Bloom FullRows handoff lost its memory reservation".to_string(),
-                        )
-                    })?;
-                    let collection = BloomCollection::try_new(
-                        data.partitions,
-                        graph.tables[id].plan.schema(),
-                        data.input_row_count,
-                        data.generation,
-                        &format!("table-{id}"),
-                        &services.context,
-                        Some(reservation),
-                    )?;
-                    collection.into_exec(format!("table-{id}"), data.properties)?
-                }
-                TransferHandoff::RowLocations { data, layout, .. } => {
-                    // The transfer handoff is the materialized table-operator
-                    // result: these locations have already passed P0's local
-                    // predicates and every applied transfer predicate. The
-                    // formal scan only fetches query payload for those exact
-                    // positions. Re-evaluating local predicates would both
-                    // violate that lifecycle and decode filter-only columns a
-                    // second time.
-                    let formal = strip_verified_local_filters(reset_plan_states(Arc::clone(
-                        &graph.tables[id].plan,
-                    ))?)?;
-                    let options = services.context.session_config().options();
-                    let formal = ProjectionPushdown::new().optimize(formal, options.as_ref())?;
-                    layout.rewrite_formal_plan(formal, &data.partitions)?
-                }
-            };
+            let replacement = publish_handoff(handoff, &graph.tables[id], id, services)?;
             replacements.push((graph.tables[id].path.clone(), replacement));
         }
 
         for id in direct_handoff_ids {
-            let replacement = formal_transfer_scan_plan(
+            let replacement = transfer_scan_plan(
                 Arc::clone(&graph.tables[id].plan),
                 &tables[id].pending_filters,
                 services.context.as_ref(),
@@ -865,14 +863,14 @@ impl BloomTransferEngine {
             }
             let ordering = join_order::optimize_join_orders(candidate)?;
             if ordering.transformed {
-                return Ok((ordering.data, true));
+                return Ok(TransferPlan::Reordered(ordering.data));
             }
         }
         let mut rewritten = formal_plan;
         for (path, replacement) in replacements {
             rewritten = replace_at_path(rewritten, &path, replacement)?;
         }
-        Ok((rewritten, false))
+        Ok(TransferPlan::Reduced(rewritten))
     }
 }
 

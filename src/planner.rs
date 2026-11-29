@@ -11,7 +11,7 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 
 use crate::compat::{is_recoverable_transfer_error, is_resource_exhausted};
 use crate::config::BloomConfig;
-use crate::transfer::{BloomTransferEngine, ParquetLayoutCache, PreparedSampleCache};
+use crate::transfer::{BloomTransferEngine, ParquetLayoutCache, PreparedSampleCache, TransferPlan};
 
 /// DataFusion query planner that inserts Bloom's transfer phase between P0 and P1.
 #[derive(Debug, Clone)]
@@ -99,7 +99,7 @@ impl QueryPlanner for BloomQueryPlanner {
             Arc::clone(&self.samples),
             Arc::clone(&self.parquet_layouts),
         );
-        let (rewritten, changed) = match transfer
+        let outcome = match transfer
             .rewrite(p0, Arc::clone(&formal_plan), session_state.task_ctx())
             .await
         {
@@ -115,7 +115,11 @@ impl QueryPlanner for BloomQueryPlanner {
             }
             Err(error) => return Err(error),
         };
-        let has_handoff = !Arc::ptr_eq(&rewritten, &formal_plan);
+        let (rewritten, changed, has_handoff) = match outcome {
+            TransferPlan::Native => (formal_plan, false, false),
+            TransferPlan::Reduced(plan) => (plan, false, true),
+            TransferPlan::Reordered(plan) => (plan, true, true),
+        };
         let finalized = if changed {
             // Restore distributions and dynamic filters after SafeSubjoin.
             let rules = session_state

@@ -11,11 +11,11 @@ use predicate::{BloomScanBoundaryExec, CascadePredicate};
 mod scan;
 #[cfg(test)]
 pub(super) use scan::predicate_is_small_integer_set;
-pub(super) use scan::{
-    formal_transfer_scan_plan, materialization_widths, required_join_columns,
-    strip_verified_local_filters,
+use scan::{
+    materialization_widths, strip_parquet_source_predicates, strip_verified_local_filters,
+    transfer_filter_plan,
 };
-use scan::{strip_parquet_source_predicates, transfer_filter_plan, transfer_scan_plan};
+pub(super) use scan::{required_join_columns, transfer_scan_plan};
 
 /// Commit a propagation source exactly once, then catch its handoff up with
 /// any restrictions learned since that first materialization.
@@ -27,60 +27,34 @@ pub(super) async fn ensure_transfer_handoff(
     random_state: &RandomState,
 ) -> Result<()> {
     if runtime.handoff.is_none() {
-        let applied_filters = runtime.pending_filters.len();
-        let (full_row_width, transfer_row_width) = materialization_widths(
-            services.policy,
-            runtime
-                .sample
-                .as_ref()
-                .map(|sample| sample.partitions.as_slice()),
-            table.plan.schema().as_ref(),
-            required_columns,
-        );
-        runtime.handoff = Some(
-            collect_transfer_handoff(
-                HandoffRequest {
-                    table,
-                    filters: &runtime.pending_filters,
-                    required_columns,
-                    input_row_hint: runtime.initial_estimate.ceil() as usize,
-                    locally_filtered_rows: runtime.initial_estimate.ceil() as usize,
-                    expected_rows: runtime.estimated_rows.ceil() as usize,
-                    full_row_width,
-                    transfer_row_width,
-                },
-                services,
-            )
-            .await?,
-        );
-        runtime.applied_filter_count = applied_filters;
-        runtime.local_filter_ms = 0.0;
-        // Subsequent estimates describe this materialization, not the source
-        // population represented by the previous sample.
-        runtime.sample = None;
+        let handoff = collect_table_handoff(table, runtime, required_columns, services).await?;
+        runtime.commit_handoff(handoff);
     }
     compact_handoff(runtime, random_state, &services.context, services.log_steps).await
 }
 
-/// Materialize a transfer result using the handoff policy, independently of
-/// the scheduler that selected this source.
-///
-/// RowLocations is speculative: unsupported plans or poor observed locality
-/// fall back to FullRows, which remains the default and correctness baseline.
-pub(super) async fn collect_transfer_handoff(
-    request: HandoffRequest<'_>,
+/// Materialize the selected table independently of the scheduler that chose it.
+/// RowLocations is speculative. Unsupported plans or poor observed locality
+/// fall back to FullRows.
+pub(super) async fn collect_table_handoff(
+    table: &BloomTable,
+    runtime: &TableRuntime,
+    required_columns: &[usize],
     services: &HandoffServices,
 ) -> Result<TransferHandoff> {
-    let HandoffRequest {
-        table,
-        filters,
+    let (full_row_width, transfer_row_width) = materialization_widths(
+        services.policy,
+        runtime
+            .sample
+            .as_ref()
+            .map(|sample| sample.partitions.as_slice()),
+        table.plan.schema().as_ref(),
         required_columns,
-        input_row_hint,
-        locally_filtered_rows,
-        expected_rows,
-        full_row_width,
-        transfer_row_width,
-    } = request;
+    );
+    let filters = &runtime.pending_filters;
+    let locally_filtered_rows = runtime.initial_estimate.ceil() as usize;
+    let input_row_hint = locally_filtered_rows;
+    let expected_rows = runtime.estimated_rows.ceil() as usize;
     let source_rows = source_rows(&table.plan)?.unwrap_or(locally_filtered_rows);
     let facts = MaterializationFacts {
         source_rows,
@@ -195,4 +169,45 @@ struct FullRowsRequest<'a> {
     full_row_width: usize,
     parquet_membership_placement: ParquetMembershipPlacement,
     log_transfer_steps: bool,
+}
+
+/// Convert an exact handoff into its replacement for the formal plan.
+pub(super) fn publish_handoff(
+    handoff: TransferHandoff,
+    table: &BloomTable,
+    id: TableId,
+    services: &HandoffServices,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    match handoff {
+        TransferHandoff::FullRows(mut data) => {
+            let reservation = data.reservation.take().ok_or_else(|| {
+                DataFusionError::Internal(
+                    "Bloom FullRows handoff lost its memory reservation".to_string(),
+                )
+            })?;
+            let collection = BloomCollection::try_new(
+                data.partitions,
+                table.plan.schema(),
+                data.input_row_count,
+                data.generation,
+                &format!("table-{id}"),
+                &services.context,
+                Some(reservation),
+            )?;
+            collection.into_exec(format!("table-{id}"), data.properties)
+        }
+        TransferHandoff::RowLocations { data, layout, .. } => {
+            // The transfer handoff is the materialized table-operator
+            // result: these locations have already passed P0's local
+            // predicates and every applied transfer predicate. The
+            // formal scan only fetches query payload for those exact
+            // positions. Re-evaluating local predicates would both
+            // violate that lifecycle and decode filter-only columns a
+            // second time.
+            let formal = strip_verified_local_filters(reset_plan_states(Arc::clone(&table.plan))?)?;
+            let options = services.context.session_config().options();
+            let formal = ProjectionPushdown::new().optimize(formal, options.as_ref())?;
+            layout.rewrite_formal_plan(formal, &data.partitions)
+        }
+    }
 }

@@ -46,18 +46,7 @@ impl SampledTable {
 
     pub(in crate::transfer) fn from_output_partitions(partitions: Vec<Vec<RecordBatch>>) -> Self {
         let rows = count_rows(&partitions);
-        Self {
-            partitions,
-            input_rows: rows,
-            output_rows: rows,
-            filter_compute_ms: 0.0,
-            estimation_population_rows: None,
-            sampled_row_groups: 0,
-            exact: false,
-            applied_filters: 0,
-            survivor_masks: vec![],
-            local_profile: None,
-        }
+        Self::from_source_sample(partitions, rows, rows)
     }
 
     pub(super) fn from_candidate_sample(
@@ -69,16 +58,10 @@ impl SampledTable {
         exact: bool,
     ) -> Self {
         Self {
-            partitions,
-            input_rows,
-            output_rows,
-            filter_compute_ms: 0.0,
             estimation_population_rows: Some(population_rows),
             sampled_row_groups,
             exact,
-            applied_filters: 0,
-            survivor_masks: vec![],
-            local_profile: None,
+            ..Self::from_source_sample(partitions, input_rows, output_rows)
         }
     }
 
@@ -312,7 +295,7 @@ mod tests {
             lineage: lineage.snapshot(0, &[0]).unwrap(),
             ..first
         };
-        assert!(install_cascade_filter(&mut runtime, incoming));
+        assert!(runtime.install_filter(incoming));
         assert_eq!(runtime.pending_filters.len(), 2);
         assert_eq!(runtime.applied_filter_count, 0);
         assert_eq!(runtime.sample.unwrap().applied_filters, 0);
