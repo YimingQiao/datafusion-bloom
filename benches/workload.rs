@@ -89,6 +89,15 @@ impl Workload {
     }
 
     fn tables(self) -> &'static [&'static str] {
+        static EXTERNAL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        if let Ok(names) = std::env::var("BENCH_PARQUET_TABLES") {
+            return EXTERNAL.get_or_init(|| {
+                names
+                    .split(',')
+                    .map(|name| &*Box::leak(name.to_owned().into_boxed_str()))
+                    .collect()
+            });
+        }
         match self {
             Self::Job | Self::CebImdb => JOB_TABLES,
             Self::StatsCeb => STATS_CEB_TABLES,
@@ -107,6 +116,9 @@ struct Options {
     threads: usize,
     batch_size: Option<usize>,
     excitation_threshold: f64,
+    filter_cost_rows_per_ms: f64,
+    safe_join_reordering: bool,
+    reoptimize: bool,
     warmups: usize,
     runs: usize,
     show_plan: bool,
@@ -121,10 +133,13 @@ struct Options {
     log_transfer: bool,
     fresh_context_per_query: bool,
     parquet_pushdown: bool,
+    force_filter_selections: bool,
+    reader_membership: bool,
     post_scan_membership: bool,
+    adaptive_membership: bool,
+    baseline_force_filter_selections: bool,
     predicate_cache_size: Option<usize>,
     preload_memory: bool,
-    reoptimize: bool,
     utf8view: bool,
     large_utf8: bool,
 }
@@ -139,7 +154,10 @@ impl Options {
         let mut scale_factor = 10;
         let mut threads = 1;
         let mut batch_size = None;
-        let mut excitation_threshold = BloomConfig::default().excitation_threshold;
+        let mut excitation_threshold = 1.0;
+        let mut filter_cost_rows_per_ms = 0.0;
+        let mut safe_join_reordering = true;
+        let mut reoptimize = false;
         let mut warmups = 1;
         let mut runs = 5;
         let mut show_plan = false;
@@ -154,10 +172,13 @@ impl Options {
         let mut log_transfer = false;
         let mut fresh_context_per_query = false;
         let mut parquet_pushdown = false;
+        let mut force_filter_selections = false;
+        let mut reader_membership = false;
         let mut post_scan_membership = false;
+        let mut adaptive_membership = false;
+        let mut baseline_force_filter_selections = false;
         let mut predicate_cache_size = None;
         let mut preload_memory = false;
-        let mut reoptimize = false;
         let mut utf8view = false;
         let mut large_utf8 = false;
 
@@ -180,12 +201,17 @@ impl Options {
                 "--log-transfer" => log_transfer = true,
                 "--fresh-context-per-query" => fresh_context_per_query = true,
                 "--parquet-pushdown" => parquet_pushdown = true,
+                "--force-filter-selections" => force_filter_selections = true,
+                "--reader-membership" => reader_membership = true,
                 "--post-scan-membership" => post_scan_membership = true,
+                "--no-safe-join-reordering" => safe_join_reordering = false,
+                "--reoptimize" => reoptimize = true,
+                "--adaptive-membership" => adaptive_membership = true,
+                "--baseline-force-filter-selections" => baseline_force_filter_selections = true,
                 "--predicate-cache-size" => {
                     predicate_cache_size = Some(parse(&flag, &next_value(&mut arguments, &flag)))
                 }
                 "--preload-memory" => preload_memory = true,
-                "--reoptimize" => reoptimize = true,
                 "--utf8view" => utf8view = true,
                 "--large-utf8" => large_utf8 = true,
                 "--workload" => workload = Workload::parse(&next_value(&mut arguments, &flag)),
@@ -209,6 +235,9 @@ impl Options {
                 "--threads" => threads = parse(&flag, &next_value(&mut arguments, &flag)),
                 "--batch-size" => {
                     batch_size = Some(parse(&flag, &next_value(&mut arguments, &flag)))
+                }
+                "--filter-cost-rows-per-ms" => {
+                    filter_cost_rows_per_ms = parse(&flag, &next_value(&mut arguments, &flag))
                 }
                 "--excitation-threshold" => {
                     excitation_threshold = parse(&flag, &next_value(&mut arguments, &flag))
@@ -239,6 +268,13 @@ impl Options {
         );
         assert!(runs > 0, "runs must be greater than zero");
         assert!(
+            usize::from(reader_membership)
+                + usize::from(post_scan_membership)
+                + usize::from(adaptive_membership)
+                <= 1,
+            "membership placement overrides are mutually exclusive"
+        );
+        assert!(
             !(utf8view && large_utf8),
             "--utf8view and --large-utf8 are mutually exclusive"
         );
@@ -247,9 +283,14 @@ impl Options {
             "--handoff-audit, --baseline-only, and --bloom-only are mutually exclusive"
         );
         assert!(
-            !preload_memory || handoff_audit || bloom_only || plan_only,
+            !preload_memory
+                || handoff_audit
+                || bloom_only
+                || plan_only
+                || (baseline_force_filter_selections && !force_filter_selections),
             "--preload-memory is diagnostic and cannot report a Baseline/Bloom speedup; use \
-             --bloom-only, --handoff-audit, or --plan-only"
+             --bloom-only, --handoff-audit, --plan-only, or \
+             --baseline-force-filter-selections for correctness-only comparisons"
         );
 
         let data_dir = data_dir.unwrap_or_else(|| match workload {
@@ -278,6 +319,9 @@ impl Options {
             threads,
             batch_size,
             excitation_threshold,
+            filter_cost_rows_per_ms,
+            safe_join_reordering,
+            reoptimize,
             warmups,
             runs,
             show_plan,
@@ -292,10 +336,13 @@ impl Options {
             log_transfer,
             fresh_context_per_query,
             parquet_pushdown,
+            force_filter_selections,
+            reader_membership,
             post_scan_membership,
+            adaptive_membership,
+            baseline_force_filter_selections,
             predicate_cache_size,
             preload_memory,
-            reoptimize,
             utf8view,
             large_utf8,
         }
@@ -360,6 +407,21 @@ struct QuerySummary {
 
 fn main() -> Result<()> {
     let options = Options::parse();
+    if options.baseline_force_filter_selections && !options.force_filter_selections {
+        println!(
+            "CORRECTNESS ONLY: native row selectors versus Bloom automatic selection; timings are not comparable."
+        );
+    }
+    eprintln!(
+        "Parquet row selection: {} (predicate cache configuration unchanged)",
+        if options.force_filter_selections {
+            "selectors"
+        } else if options.baseline_force_filter_selections {
+            "native selectors / Bloom automatic (correctness only)"
+        } else {
+            "automatic"
+        }
+    );
     let mut runtime_builder = if options.threads == 1 {
         RuntimeBuilder::new_current_thread()
     } else {
@@ -446,7 +508,7 @@ async fn run(options: Options) -> Result<()> {
         options.workload.name().to_uppercase()
     );
     println!(
-        "data={} source={} queries={} selected={} threads={} batch_size={} string_type={} excitation_threshold={} warmups={} runs={} scale_factor={} row_locations={} sampling={} instant_row_groups={} reoptimize={} parquet_pushdown={} predicate_cache_size={:?} membership={} context={}",
+        "data={} source={} queries={} selected={} threads={} batch_size={} string_type={} excitation_threshold={} filter_cost_rows_per_ms={} safe_join_reordering={} reoptimize={} warmups={} runs={} scale_factor={} row_locations={} sampling={} instant_row_groups={} parquet_pushdown={} predicate_cache_size={:?} membership={} context={}",
         options.data_dir.display(),
         source_name(&options),
         options.query_dir.display(),
@@ -455,20 +517,18 @@ async fn run(options: Options) -> Result<()> {
         effective_batch_size(&options),
         string_type_name(&options),
         options.excitation_threshold,
+        options.filter_cost_rows_per_ms,
+        options.safe_join_reordering,
+        options.reoptimize,
         options.warmups,
         options.runs,
         options.scale_factor,
         options.row_locations,
         sampling_mode_name(&options),
         options.instant_parquet_row_groups,
-        options.reoptimize,
         options.parquet_pushdown,
         options.predicate_cache_size,
-        if options.post_scan_membership {
-            "post-scan"
-        } else {
-            "reader"
-        },
+        membership_placement_name(&options),
         if options.fresh_context_per_query {
             "fresh-per-query"
         } else {
@@ -670,7 +730,7 @@ async fn run_bloom_only(
         options.workload.name().to_uppercase()
     );
     println!(
-        "data={} source={} queries={} selected={} threads={} batch_size={} string_type={} excitation_threshold={} warmups={} runs={} sampling={} instant_row_groups={} reoptimize={} predicate_cache_size={:?} membership={} context={}",
+        "data={} source={} queries={} selected={} threads={} batch_size={} string_type={} excitation_threshold={} filter_cost_rows_per_ms={} safe_join_reordering={} reoptimize={} warmups={} runs={} sampling={} instant_row_groups={} predicate_cache_size={:?} membership={} context={}",
         options.data_dir.display(),
         source_name(options),
         options.query_dir.display(),
@@ -679,17 +739,15 @@ async fn run_bloom_only(
         effective_batch_size(options),
         string_type_name(options),
         options.excitation_threshold,
+        options.filter_cost_rows_per_ms,
+        options.safe_join_reordering,
+        options.reoptimize,
         options.warmups,
         options.runs,
         sampling_mode_name(options),
         options.instant_parquet_row_groups,
-        options.reoptimize,
         options.predicate_cache_size,
-        if options.post_scan_membership {
-            "post-scan"
-        } else {
-            "reader"
-        },
+        membership_placement_name(options),
         if options.fresh_context_per_query {
             "fresh-per-query"
         } else {
@@ -877,6 +935,11 @@ fn benchmark_session_config(options: &Options) -> SessionConfig {
         config.options_mut().execution.parquet.pushdown_filters = true;
         config.options_mut().execution.parquet.reorder_filters = true;
     }
+    config
+        .options_mut()
+        .execution
+        .parquet
+        .force_filter_selections = options.force_filter_selections;
     if let Some(size) = options.predicate_cache_size {
         config
             .options_mut()
@@ -951,13 +1014,22 @@ async fn make_context(
     bloom: bool,
     preloaded: Option<&PreloadedData>,
 ) -> Result<SessionContext> {
-    let config = benchmark_session_config(options);
+    let mut config = benchmark_session_config(options);
+    if !bloom && options.baseline_force_filter_selections {
+        config
+            .options_mut()
+            .execution
+            .parquet
+            .force_filter_selections = true;
+    }
     let mut state = SessionStateBuilder::new_with_default_features()
         .with_config(config)
         .build();
     if bloom {
         let mut bloom_config = BloomConfig::default().with_all_bounded_sources();
         bloom_config.excitation_threshold = options.excitation_threshold;
+        bloom_config.filter_cost_rows_per_ms = options.filter_cost_rows_per_ms;
+        bloom_config.safe_join_reordering = options.safe_join_reordering;
         bloom_config.reoptimize = options.reoptimize;
         if options.row_locations {
             bloom_config = bloom_config.with_row_locations();
@@ -967,9 +1039,7 @@ async fn make_context(
                 .with_instant_sampling()
                 .with_instant_parquet_row_groups(options.instant_parquet_row_groups);
         }
-        if options.post_scan_membership {
-            bloom_config = bloom_config.with_post_scan_membership();
-        }
+        bloom_config.parquet_membership_placement = membership_placement(options);
         if options.log_transfer {
             bloom_config = bloom_config.with_transfer_logging();
         }
@@ -1388,6 +1458,28 @@ fn source_name(options: &Options) -> &'static str {
     }
 }
 
+fn membership_placement(options: &Options) -> datafusion_bloom::ParquetMembershipPlacement {
+    use datafusion_bloom::ParquetMembershipPlacement;
+    if options.reader_membership {
+        ParquetMembershipPlacement::Reader
+    } else if options.post_scan_membership {
+        ParquetMembershipPlacement::PostScan
+    } else if options.adaptive_membership {
+        ParquetMembershipPlacement::Adaptive
+    } else {
+        BloomConfig::default().parquet_membership_placement
+    }
+}
+
+fn membership_placement_name(options: &Options) -> &'static str {
+    use datafusion_bloom::ParquetMembershipPlacement;
+    match membership_placement(options) {
+        ParquetMembershipPlacement::Reader => "reader",
+        ParquetMembershipPlacement::PostScan => "post-scan",
+        ParquetMembershipPlacement::Adaptive => "adaptive",
+    }
+}
+
 fn string_type_name(options: &Options) -> &'static str {
     if options.utf8view {
         "Utf8View"
@@ -1420,6 +1512,9 @@ fn print_help() {
          --utf8view                Restore DataFusion's native Utf8View strings\n\
          --large-utf8              Require 64-bit-offset strings from Parquet\n\
          --excitation-threshold F  Reactivate below this cardinality fraction (default: 1)\n\
+         --reoptimize              Diagnostic physical re-optimization pass\n\
+         --no-safe-join-reordering  Preserve the native join order after transfer\n\
+         --filter-cost-rows-per-ms F  Weight sampled filter CPU work (default: 0)\n\
          --warmups N               Untimed pairs per query (default: 1)\n\
          --runs N                  Timed pairs per query (default: 5)\n\
          --row-locations           Enable experimental cost-based row-location handoffs\n\
@@ -1427,10 +1522,13 @@ fn print_help() {
          --instant-parquet-row-groups N  Stratified candidate row groups (default: 4)\n\
          --fresh-context-per-query Do not reuse Bloom samples across different queries\n\
          --parquet-pushdown        Enable Parquet late-materialized filter pushdown\n\
+         --force-filter-selections Use Parquet row selectors instead of automatic masks\n\
+         --reader-membership       Always evaluate membership inside the Parquet reader\n\
          --post-scan-membership    Evaluate Bloom membership after Parquet decoding\n\
+         --adaptive-membership     Per-scan membership placement (default)\n\
+         --baseline-force-filter-selections  Correctness only: native selectors, Bloom auto\n\
          --predicate-cache-size N Override Parquet predicate cache bytes (0 disables)\n\
          --preload-memory          Diagnostic MemTable input (requires Bloom-only/audit/plan-only)\n\
-         --reoptimize              Experimental: rerun P1 physical optimization after transfer\n\
          --log-transfer            Print Bloom transfer scheduling and phase timings\n\
          --show-metrics            Print executed-plan metrics after timing\n\
          --plan-only               Print baseline physical plans without executing queries\n\

@@ -566,8 +566,7 @@ mod tests {
             assert_safe(&original, false);
 
             // D must precede the site-only subjoins to constrain their matching keys.
-            let decision =
-                super::super::optimize_join_orders(Arc::clone(&original), 131_072, false)?;
+            let decision = super::super::optimize_join_orders(Arc::clone(&original))?;
             assert!(decision.transformed);
             let repaired = decision.data;
             assert_safe(&repaired, true);

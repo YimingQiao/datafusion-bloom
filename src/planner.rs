@@ -71,20 +71,6 @@ impl QueryPlanner for BloomQueryPlanner {
             );
         };
 
-        // Keep DataFusion's native physical plan as the formal join plan. Bloom
-        // only replaces table-operator leaves that produce a transfer handoff;
-        // every untouched leaf therefore retains DataFusion's runtime dynamic
-        // filters and the join stage remains otherwise unchanged.
-        let formal_plan = default_planner
-            .create_physical_plan(logical_plan, session)
-            .await?;
-
-        // A threshold above one requests transfer even for an unchanged input.
-        if self.config.excitation_threshold <= 1.0 && crate::graph::native_single_join(&formal_plan)
-        {
-            return Ok(formal_plan);
-        }
-
         // A table-operator child must be independently executable during
         // transfer. Runtime state produced by a surrounding join cannot be part
         // of P0, so build a separate P0 with dynamic-filter mechanisms disabled.
@@ -98,12 +84,15 @@ impl QueryPlanner for BloomQueryPlanner {
         let p0 = default_planner
             .create_physical_plan(logical_plan, &p0_state)
             .await?;
+        let formal_plan = default_planner
+            .create_physical_plan(logical_plan, session)
+            .await?;
         let transfer = BloomTransferEngine::new(
             self.config.clone(),
             Arc::clone(&self.samples),
             Arc::clone(&self.parquet_layouts),
         );
-        let (rewritten, join_changed) = match transfer
+        let (rewritten, changed) = match transfer
             .rewrite(p0, Arc::clone(&formal_plan), session_state.task_ctx())
             .await
         {
@@ -119,31 +108,24 @@ impl QueryPlanner for BloomQueryPlanner {
             }
             Err(error) => return Err(error),
         };
-
-        let finalized = if join_changed {
-            // Restore required distributions and dynamic filters on the new tree.
-            let rules = session_state
-                .physical_optimizers()
-                .iter()
-                .filter(|rule| rule.name() != "join_selection")
-                .cloned()
-                .collect();
-            let state = SessionStateBuilder::new_from_existing(session_state.clone())
-                .with_physical_optimizer_rules(rules)
-                .build();
-            default_planner.optimize_physical_plan(rewritten, &state, |_, _| {})
-        } else if self.config.reoptimize {
-            default_planner.optimize_physical_plan(rewritten, session_state, |_, _| {})
-        } else {
-            Ok(rewritten)
-        }?;
-        crate::transfer::balance_join_probes(
-            finalized,
-            session_state
-                .config()
-                .options()
-                .optimizer
-                .hash_join_single_partition_threshold,
-        )
+        if !changed {
+            return if self.config.reoptimize {
+                default_planner.optimize_physical_plan(rewritten, session_state, |_, _| {})
+            } else {
+                Ok(rewritten)
+            };
+        }
+        // Restore distributions and dynamic filters after a structural rewrite.
+        // Retain the build/probe choices made using the handoff cardinalities.
+        let rules = session_state
+            .physical_optimizers()
+            .iter()
+            .filter(|rule| rule.name() != "join_selection")
+            .cloned()
+            .collect();
+        let state = SessionStateBuilder::new_from_existing(session_state.clone())
+            .with_physical_optimizer_rules(rules)
+            .build();
+        default_planner.optimize_physical_plan(rewritten, &state, |_, _| {})
     }
 }

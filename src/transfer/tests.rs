@@ -13,7 +13,7 @@ use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 
-use super::handoff::predicate_is_expensive;
+use super::handoff::predicate_is_small_integer_set;
 use super::policy::{MaterializationFacts, MaterializationStrategy, choose_materialization};
 use super::sampling::localize_range;
 use super::{
@@ -229,7 +229,7 @@ fn compact_materialization_fills_batches_across_input_boundaries() {
 }
 
 #[test]
-fn transfer_predicate_order_classifies_strings_after_numeric_columns() {
+fn transfer_predicate_order_prioritizes_small_integer_sets() {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("label", DataType::Utf8, false),
@@ -245,6 +245,6 @@ fn transfer_predicate_order_classifies_strings_after_numeric_columns() {
         Arc::new(Literal::new(ScalarValue::Utf8(Some("Bloom".to_string())))),
     )) as Arc<dyn PhysicalExpr>;
 
-    assert!(!predicate_is_expensive(&numeric, &schema));
-    assert!(predicate_is_expensive(&string, &schema));
+    assert!(predicate_is_small_integer_set(&numeric, &schema));
+    assert!(!predicate_is_small_integer_set(&string, &schema));
 }

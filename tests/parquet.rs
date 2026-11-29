@@ -906,7 +906,7 @@ async fn row_location_mode_preserves_single_aggregate_partitioning() -> Result<(
 }
 
 #[tokio::test]
-async fn direct_membership_uses_the_parquet_reader_by_default() -> Result<()> {
+async fn direct_singleton_membership_uses_native_parquet_equality() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let a_directory = directory.path().join("a");
     let b_directory = directory.path().join("b");
@@ -992,17 +992,6 @@ async fn direct_membership_uses_the_parquet_reader_by_default() -> Result<()> {
     let formatted_plan = displayable(plan.as_ref()).indent(false).to_string();
     assert!(
         !formatted_plan.contains("BloomScanBoundaryExec"),
-        "{formatted_plan}"
-    );
-    assert!(
-        formatted_plan.contains("BloomTransferMembership"),
-        "{formatted_plan}"
-    );
-    assert!(
-        formatted_plan
-            .lines()
-            .filter(|line| line.contains("DataSourceExec"))
-            .any(|line| line.contains("BloomTransferMembership")),
         "{formatted_plan}"
     );
     assert!(

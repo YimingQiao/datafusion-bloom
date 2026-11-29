@@ -87,7 +87,7 @@ BLOOM_BENCH_WARMUPS=1 BLOOM_BENCH_RUNS=3 \
 
 No run-script path changes DataFusion's batch size. Set
 `BLOOM_BENCH_THREADS` to change both the Tokio worker count and DataFusion
-target partitions; the README reports complete one- and eight-thread tables.
+target partitions.
 Instant runs accept `BLOOM_BENCH_INSTANT_ROW_GROUPS` for sampling sensitivity
 checks. `BLOOM_BENCH_PREDICATE_CACHE_SIZE` defaults to zero for both engines to
 avoid the Arrow 59.2
@@ -211,7 +211,8 @@ cargo bench --bench workload -- \
 handoff modes, scan metrics, and transfer/finalization time. The result table
 reports separate `full_rows`, `row_locations`, and `direct` counts.
 `--post-scan-membership` moves Bloom membership above the Parquet reader for an
-A/B diagnosis; reader placement is the default. `--parquet-pushdown` enables
+A/B diagnosis. Adaptive placement is the default. `--reader-membership`
+forces reader placement. `--parquet-pushdown` enables
 DataFusion's general Parquet filter pushdown for both Baseline and Bloom.
 `--handoff-audit` executes Bloom only, fully materializes and fingerprints each
 output, and reports those counts without paying for a baseline run; it is the
@@ -226,8 +227,10 @@ the source capabilities and resulting physical plan differ from Parquet.
 the executed baseline and Bloom physical-plan metrics after timing; formatting
 those metrics is deliberately outside the measured interval. `--show-plan`
 prints fresh physical plans, and `--plan-only` performs no formal query
-execution. `--reoptimize` is an experimental diagnostic that reruns P1 after
-transfer; release results preserve DataFusion's original join tree and sides.
+execution. `--no-safe-join-reordering` keeps DataFusion's original join tree and
+hash join build/probe choices. Use it with `--excitation-threshold 0.9`,
+`--filter-cost-rows-per-ms 0`, and `--utf8view` for the frozen single-node
+evaluation configuration.
 
 Every timed run materializes the complete Arrow output and verifies an
 order-independent fingerprint containing row count, two independent sums, and

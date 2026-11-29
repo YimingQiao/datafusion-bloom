@@ -245,7 +245,9 @@ fn compact_batch_group(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
             "Bloom compact batch exceeded UInt32 row-index capacity".to_string(),
         )
     })?;
-    let indices = UInt32Array::from_iter_values(0..row_count);
+    // Most full-size primitive batches already own suitably sized buffers.
+    // Allocate take indices only if some column actually needs copying.
+    let mut indices = None;
     let mut changed = false;
     let columns = batch
         .columns()
@@ -286,7 +288,9 @@ fn compact_batch_group(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
                 return Ok(Arc::clone(array));
             }
             changed = true;
-            Ok(take(array.as_ref(), &indices, None)?)
+            let indices =
+                indices.get_or_insert_with(|| UInt32Array::from_iter_values(0..row_count));
+            Ok(take(array.as_ref(), indices, None)?)
         })
         .collect::<Result<Vec<_>>>()?;
     if changed {

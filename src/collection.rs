@@ -163,7 +163,6 @@ impl BloomCollection {
             collection: self,
             memory,
             properties,
-            key_domains: Arc::default(),
             label: label.into(),
         };
         Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
@@ -215,29 +214,6 @@ pub(crate) struct BloomCollectionSource {
     memory: MemorySourceConfig,
     properties: Option<Arc<PlanProperties>>,
     label: String,
-    key_domains: Arc<[(usize, usize)]>,
-}
-
-impl BloomCollectionSource {
-    pub(crate) fn with_key_domains(
-        plan: &Arc<dyn ExecutionPlan>,
-        domains: &[(usize, usize)],
-    ) -> Arc<dyn ExecutionPlan> {
-        if domains.is_empty() {
-            return Arc::clone(plan);
-        }
-        let Some(source) = plan
-            .downcast_ref::<DataSourceExec>()
-            .and_then(|scan| scan.data_source().downcast_ref::<Self>())
-        else {
-            return Arc::clone(plan);
-        };
-        let source = Self {
-            key_domains: domains.into(),
-            ..source.clone()
-        };
-        Arc::new(DataSourceExec::new(Arc::new(source)))
-    }
 }
 
 impl fmt::Debug for BloomCollectionSource {
@@ -306,18 +282,7 @@ impl DataSource for BloomCollectionSource {
     }
 
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        let mut stats = self.memory.partition_statistics(partition)?;
-        if partition.is_none() && self.fetch().is_none() && !self.key_domains.is_empty() {
-            let stats = Arc::make_mut(&mut stats);
-            for &(index, bound) in self.key_domains.iter() {
-                let col = &mut stats.column_statistics[index];
-                let estimate = bound.min(self.collection.row_count);
-                if col.distinct_count.get_value().is_none_or(|v| estimate < *v) {
-                    col.distinct_count = datafusion::common::stats::Precision::Inexact(estimate);
-                }
-            }
-        }
-        Ok(stats)
+        self.memory.partition_statistics(partition)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn DataSource>> {
@@ -325,7 +290,6 @@ impl DataSource for BloomCollectionSource {
             collection: Arc::clone(&self.collection),
             memory: self.memory.clone().with_limit(limit),
             properties: self.properties.clone(),
-            key_domains: Arc::clone(&self.key_domains),
             label: self.label.clone(),
         }))
     }

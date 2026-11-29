@@ -21,6 +21,23 @@ pub enum ParquetMembershipPlacement {
     /// Decode the scan projection first and evaluate membership in Arrow.
     /// This is retained as a diagnostic fallback for reader regressions.
     PostScan,
+    /// Use Arrow filtering for fixed-width scans without local
+    /// predicates, retaining reader placement for selective payload decoding.
+    Adaptive,
+}
+
+impl ParquetMembershipPlacement {
+    /// Highly selective membership remains in the reader. Above roughly one
+    /// survivor per 32 rows, scattered masks can touch most decoder words;
+    /// the adaptive scan policy then checks the projection and local filters.
+    /// This threshold is a performance heuristic, never a correctness rule.
+    pub(crate) fn for_estimated_rows(self, output_rows: f64, input_rows: f64) -> Self {
+        if self == Self::Adaptive && !(input_rows > 0.0 && output_rows >= input_rows / 32.0) {
+            Self::Reader
+        } else {
+            self
+        }
+    }
 }
 
 /// Lifetime and physical shape of base-table samples used for transfer estimates.
@@ -45,13 +62,6 @@ pub struct BloomConfig {
     pub false_positive_rate: f64,
     /// Restrict the initial implementation to immutable in-memory sources.
     pub memory_sources_only: bool,
-    /// Run DataFusion's physical optimizer again after materialization.
-    ///
-    /// This is experimental. The default preserves the join tree and build /
-    /// probe choices already made from the original source statistics. Exact
-    /// handoff row counts alone do not describe join-key multiplicity and can
-    /// make a second join-selection pass substantially worse.
-    pub reoptimize: bool,
     /// Select how a transfer materialization is handed to formal execution.
     ///
     /// This policy is deliberately independent of transfer scheduling.
@@ -72,6 +82,13 @@ pub struct BloomConfig {
     /// Reactivate a table when its estimated cardinality falls below this
     /// fraction of the last committed baseline.
     pub excitation_threshold: f64,
+    /// Rerun DataFusion physical optimization as a diagnostic.
+    pub reoptimize: bool,
+    /// Rebuild unsafe inner join orders after predicate transfer.
+    pub safe_join_reordering: bool,
+    /// Tuple-cost units per millisecond of sampled filter computation.
+    /// Zero preserves cardinality-only scheduling.
+    pub filter_cost_rows_per_ms: f64,
 }
 
 impl Default for BloomConfig {
@@ -81,14 +98,16 @@ impl Default for BloomConfig {
             log_transfer_steps: false,
             false_positive_rate: 0.01,
             memory_sources_only: true,
-            reoptimize: false,
             handoff_policy: HandoffPolicy::FullRows,
-            parquet_membership_placement: ParquetMembershipPlacement::Reader,
+            parquet_membership_placement: ParquetMembershipPlacement::Adaptive,
             max_transfer_rounds: 64,
             sample_rows: 10_000,
             sampling_mode: SamplingMode::Prepared,
             instant_parquet_row_groups: 4,
-            excitation_threshold: 0.9,
+            excitation_threshold: 1.0,
+            filter_cost_rows_per_ms: 0.0,
+            safe_join_reordering: true,
+            reoptimize: false,
         }
     }
 }
@@ -116,6 +135,13 @@ impl BloomConfig {
     /// continue to use `FullRows`.
     pub fn with_row_locations(mut self) -> Self {
         self.handoff_policy = HandoffPolicy::CostBasedRowLocations;
+        self
+    }
+
+    /// Always evaluate transfer membership inside the Parquet reader.
+    /// This overrides the default per-scan placement policy.
+    pub fn with_reader_membership(mut self) -> Self {
+        self.parquet_membership_placement = ParquetMembershipPlacement::Reader;
         self
     }
 
@@ -157,6 +183,9 @@ impl BloomConfig {
         }
         if !self.excitation_threshold.is_finite() || self.excitation_threshold <= 0.0 {
             return plan_err!("Bloom excitation_threshold must be finite and greater than 0");
+        }
+        if !self.filter_cost_rows_per_ms.is_finite() || self.filter_cost_rows_per_ms < 0.0 {
+            return plan_err!("Bloom filter_cost_rows_per_ms must be finite and nonnegative");
         }
         Ok(())
     }

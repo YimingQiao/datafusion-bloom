@@ -22,7 +22,7 @@ Yiming Qiao's papers:
 -->
 
 [![Version: 0.2.0](https://img.shields.io/badge/version-0.2.0-blue)](Cargo.toml)
-[![DataFusion: 55.0.0](https://img.shields.io/badge/DataFusion-55.0.0-orange)](Cargo.toml)
+[![DataFusion: 55.3.0](https://img.shields.io/badge/DataFusion-55.3.0-orange)](Cargo.toml)
 [![CI](https://github.com/YimingQiao/datafusion-bloom/actions/workflows/ci.yml/badge.svg)](https://github.com/YimingQiao/datafusion-bloom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -38,7 +38,7 @@ SQL -> DataFusion optimized plan
   transfer: estimate -> propagate -> materialize
              |
              v
-  join: use transfer statistics to refine the DataFusion HashJoinExec tree
+  join: execute DataFusion’s physical plan over the reduced inputs
 ```
 
 Bloom divides execution into two strict stages. **Transfer** propagates safe
@@ -46,12 +46,10 @@ join-key membership across the graph and produces compact table handoffs.
 **Join** substitutes those handoffs into DataFusion's already optimized plan
 and runs its stock joins, aggregates, exchanges, and output operators.
 
-For an acyclic inner-equijoin scope, Bloom checks whether each intermediate join
-can form a connected subtree of a valid join tree. An unsafe order is rebuilt
-directly from a valid join tree, using post-transfer row estimates to prioritize
-its edges and select hash build sides. Bloom also exposes observed key-domain
-bounds for build-side selection. The bound on intermediate cardinality for a
-safe order applies after exact full reduction.
+After transfer, SafeSubjoin rebuilds unsafe orders in eligible acyclic
+inner-equijoin scopes directly from a valid join tree. It uses handoff
+cardinalities to select build sides. Set `safe_join_reordering` to `false`
+to preserve DataFusion's join tree and build/probe choices.
 
 ## What Bloom adds
 
@@ -92,7 +90,7 @@ Bloom releases follow DataFusion's major-version boundary:
 
 | DataFusion Bloom | DataFusion | Minimum Rust |
 |---|---|---|
-| `0.2.x` | `55.x` | `1.94` |
+| `0.2.x` | `55.x` starting at `55.3.0` | `1.94` |
 | `0.1.x` | `54.x` starting at `54.1.0` | `1.88` |
 
 CI tests both the committed lockfile and a fresh latest-compatible dependency
@@ -100,16 +98,16 @@ resolution. DataFusion major versions may change physical-planner interfaces
 and receive a separately tested Bloom release rather than being accepted
 silently.
 
-Bloom currently supports bounded inner equi-join graphs whose join keys can be
-traced to table columns, including nullable and composite keys. Unsupported
+Bloom supports bounded inner equijoins and eligible semijoins whose join keys
+can be traced to table columns, including nullable and composite keys. Unsupported
 outer joins, untraceable expressions, and unsafe dependent subplans fall back
 to the original DataFusion plan.
 
 ## Build and test
 
 ```bash
-cargo build --release
-cargo test --lib --tests
+cargo build --release --locked
+cargo test --locked --lib --tests
 cargo clippy --lib --tests --benches -- -D warnings
 ```
 
@@ -177,12 +175,13 @@ The main configuration fields are:
 | `max_transfer_rounds` | `64` | Fixed-point safety bound |
 | `excitation_threshold` | `1.0` | Cardinality fraction that reactivates a source |
 | `handoff_policy` | `FullRows` | Formal transfer handoff representation |
-| `parquet_membership_placement` | `Reader` | Reader-side or diagnostic post-scan membership |
-| `reoptimize` | `false` | Experimental P1 physical reoptimization |
+| `parquet_membership_placement` | `Adaptive` | Per-scan choice between reader and Arrow membership |
+| `safe_join_reordering` | `true` | Rebuild unsafe acyclic inner join orders after transfer |
+| `filter_cost_rows_per_ms` | `0.0` | Optional local-predicate cost weight |
 
 `with_transfer_logging()` prints propagation decisions, materialization phases,
-handoff counts, and scan metrics. `with_post_scan_membership()` retains an A/B
-path for investigating unusual Parquet-reader regressions.
+handoff counts, and scan metrics. Use `with_reader_membership()` or
+`with_post_scan_membership()` to override adaptive membership placement.
 
 FullRows handoffs and prepared samples reserve their retained Arrow bytes in
 DataFusion's memory pool. If transfer cannot obtain or grow that reservation,

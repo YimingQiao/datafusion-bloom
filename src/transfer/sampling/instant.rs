@@ -58,16 +58,19 @@ pub(in crate::transfer) async fn instant_parquet_sample(
         return Ok(None);
     };
     let sampled_plan = replace_at_path(Arc::clone(&table.plan), source_path, sampled_source)?;
-    let partitions = collect_partitioned(reset_plan_states(sampled_plan)?, context).await?;
+    let sampled_plan = reset_plan_states(sampled_plan)?;
+    let partitions = collect_partitioned(Arc::clone(&sampled_plan), context).await?;
     let output_rows = count_rows(&partitions);
-    Ok(Some(SampledTable::from_candidate_sample(
+    let mut sample = SampledTable::from_candidate_sample(
         partitions,
         sample_plan.sampled_rows,
         output_rows,
         sample_plan.candidate_rows,
         sample_plan.sampled_row_groups,
         sample_plan.sampled_rows >= sample_plan.candidate_rows,
-    )))
+    );
+    sample.filter_compute_ms = super::sampled_filter_compute_ns(&sampled_plan) as f64 / 1_000_000.0;
+    Ok(Some(sample))
 }
 
 #[derive(Debug, Clone, Copy)]

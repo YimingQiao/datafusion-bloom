@@ -10,7 +10,7 @@ mod predicate;
 use predicate::{BloomScanBoundaryExec, CascadePredicate};
 mod scan;
 #[cfg(test)]
-pub(super) use scan::predicate_is_expensive;
+pub(super) use scan::predicate_is_small_integer_set;
 pub(super) use scan::{
     formal_transfer_scan_plan, materialization_widths, required_join_columns,
     strip_verified_local_filters,
@@ -54,12 +54,12 @@ pub(super) async fn ensure_transfer_handoff(
             .await?,
         );
         runtime.applied_filter_count = applied_filters;
+        runtime.local_filter_ms = 0.0;
+        // Subsequent estimates describe this materialization, not the source
+        // population represented by the previous sample.
+        runtime.sample = None;
     }
-    compact_handoff(
-        runtime,
-        random_state,
-        services.context.session_config().batch_size(),
-    )
+    compact_handoff(runtime, random_state, &services.context, services.log_steps).await
 }
 
 /// Materialize a transfer result using the handoff policy, independently of
@@ -177,7 +177,9 @@ pub(super) async fn collect_transfer_handoff(
             input_row_hint,
             expected_rows,
             full_row_width,
-            parquet_membership_placement: services.parquet_membership_placement,
+            parquet_membership_placement: services
+                .parquet_membership_placement
+                .for_estimated_rows(expected_rows as f64, source_rows as f64),
             log_transfer_steps: services.log_steps,
         },
         Arc::clone(&services.context),

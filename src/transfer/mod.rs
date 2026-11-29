@@ -1,7 +1,7 @@
 //! Bloom's query-local transfer phase.
 //!
-//! The scheduler in this module reasons only about graph propagation and
-//! cardinality. Its supporting modules keep the physical concerns separate:
+//! The scheduler combines graph propagation with cardinality and optional
+//! predicate-work estimates. Its supporting modules keep execution separate:
 //! sampling estimates reductions, policy chooses a handoff representation,
 //! handoff builds it, materialization establishes owned Arrow buffers, and
 //! row_locations implements the optional late-materialization path.
@@ -87,7 +87,6 @@ use handoff::{
 mod inspection;
 mod join_order;
 use inspection::*;
-pub(crate) use join_order::balance_join_probes;
 mod materialization;
 mod membership;
 use membership::*;
@@ -251,14 +250,21 @@ struct CascadeFilter {
 
 #[derive(Debug)]
 struct TableRuntime {
-    key_domains: BTreeMap<usize, usize>,
     initial_estimate: f64,
     estimated_rows: f64,
     baseline_rows: f64,
+    // Remaining local predicate work, updated from common-sample pass masks.
+    local_filter_ms: f64,
     pending_filters: Vec<CascadeFilter>,
     applied_filter_count: usize,
     sample: Option<SampledTable>,
     handoff: Option<TransferHandoff>,
+}
+
+impl TableRuntime {
+    fn scheduling_score(&self, rows_per_ms: f64) -> f64 {
+        2.0 * self.estimated_rows + rows_per_ms * self.local_filter_ms
+    }
 }
 
 /// Runtime services owned by the handoff/materialization layer. Keeping these
@@ -269,6 +275,7 @@ struct HandoffServices {
     policy: HandoffPolicy,
     parquet_membership_placement: ParquetMembershipPlacement,
     sampling_mode: SamplingMode,
+    profile_filters: bool,
     instant_parquet_row_groups: usize,
     log_steps: bool,
     parquet_layouts: Arc<ParquetLayoutCache>,
@@ -375,12 +382,16 @@ impl BloomTransferEngine {
         }
         let mut lineage = LineageTracker::try_new(&graph)?;
         let mut filter_cache = TransferFilterCache::new();
+        // Previously built exact filters certify the keys of each monotonically
+        // shrinking handoff. Reuse existing Arc storage from the filter cache.
+        let mut built_key_filters = HashMap::new();
         let mut active = initial_active_tables(&tables, &self.config);
         let random_state = RandomState::with_seed(HASH_SEED);
         let handoff_services = HandoffServices {
             policy: self.config.handoff_policy,
             parquet_membership_placement: self.config.parquet_membership_placement,
             sampling_mode: self.config.sampling_mode,
+            profile_filters: self.config.filter_cost_rows_per_ms > 0.0,
             instant_parquet_row_groups: self.config.instant_parquet_row_groups,
             log_steps: self.config.log_transfer_steps,
             parquet_layouts: Arc::clone(&self.parquet_layouts),
@@ -391,7 +402,23 @@ impl BloomTransferEngine {
         // useful source, execute it exactly, transfer its current lineage, and
         // use a bounded destination sample before deciding what to execute next.
         for round in 0..self.config.max_transfer_rounds {
-            let Some(source) = pop_smallest_active(&mut active, &tables) else {
+            if self.config.log_transfer_steps {
+                for &candidate in &active {
+                    let table = &tables[candidate];
+                    eprintln!(
+                        "  [schedule-candidate] round={} table={} estimate={:.0} filter_ms={:.3} score={:.0} materialized={}",
+                        round + 1,
+                        candidate,
+                        table.estimated_rows,
+                        table.local_filter_ms,
+                        table.scheduling_score(self.config.filter_cost_rows_per_ms),
+                        table.handoff.is_some(),
+                    );
+                }
+            }
+            let Some(source) =
+                pop_smallest_active(&mut active, &tables, self.config.filter_cost_rows_per_ms)
+            else {
                 break;
             };
             let candidates = collect_outgoing_edges(source, &graph, &tables, &lineage)?;
@@ -407,10 +434,12 @@ impl BloomTransferEngine {
             }
             if self.config.log_transfer_steps {
                 eprintln!(
-                    "[Bloom] round={} source={} estimate={:.0} candidates={}",
+                    "[Bloom] round={} source={} estimate={:.0} filter_ms={:.3} score={:.0} candidates={}",
                     round + 1,
                     source,
                     tables[source].estimated_rows,
+                    tables[source].local_filter_ms,
+                    tables[source].scheduling_score(self.config.filter_cost_rows_per_ms),
                     candidates.len()
                 );
             }
@@ -456,11 +485,6 @@ impl BloomTransferEngine {
             // An empty input makes its inner-join subtree empty, so scanning
             // pending destinations cannot improve formal execution.
             if source_rows == 0 {
-                if let Some(plan) =
-                    inspection::collapse_empty_join(&transfer_plan, &graph.tables[source].path)?
-                {
-                    return Ok((plan, true));
-                }
                 for table in &mut tables {
                     table.pending_filters.clear();
                     table.applied_filter_count = 0;
@@ -479,7 +503,7 @@ impl BloomTransferEngine {
                     "missing Bloom materialization for filter source {source}"
                 ))
             })?;
-            let (mut built, membership_workers) = build_transfer_filters(
+            let (built, membership_workers) = build_transfer_filters(
                 handoff,
                 &build_specs,
                 &random_state,
@@ -487,37 +511,6 @@ impl BloomTransferEngine {
                 handoff_services.context.as_ref(),
             )
             .await?;
-            // A single-key send from the same materialized rows may already
-            // prove that one component of a composite key is constant.
-            let constants: HashMap<_, _> = build_specs
-                .iter()
-                .zip(&built)
-                .filter_map(|(keys, filter)| {
-                    let [key] = keys.as_slice() else {
-                        return None;
-                    };
-                    let col = key.downcast_ref::<Column>()?;
-                    let (lo, hi) = filter.integer_bounds()?;
-                    (lo == hi).then_some((col.index(), lo))
-                })
-                .collect();
-            if !constants.is_empty() {
-                for (keys, filter) in build_specs.iter().zip(&mut built) {
-                    if keys.len() < 2 {
-                        continue;
-                    }
-                    if let Some(unique) = Arc::get_mut(filter) {
-                        unique.component_constants = keys
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, key)| {
-                                let col = key.downcast_ref::<Column>()?;
-                                constants.get(&col.index()).map(|&value| (i, value))
-                            })
-                            .collect();
-                    }
-                }
-            }
             if self.config.log_transfer_steps {
                 eprintln!(
                     "  [build] distinct={} cache_hits={} workers={} elapsed_ms={:.3}",
@@ -529,6 +522,18 @@ impl BloomTransferEngine {
                     membership_workers,
                     build_started.elapsed().as_secs_f64() * 1000.0
                 );
+                for (keys, filter) in build_specs.iter().zip(&built) {
+                    eprintln!(
+                        "  [build-filter] keys=[{}] representation={} bytes={} integer_bounds={:?}",
+                        keys.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        filter.representation(),
+                        filter.allocated_bytes(),
+                        filter.integer_bounds(),
+                    );
+                }
             }
             let mut affected = BTreeMap::new();
             for activation in &mut activations {
@@ -544,18 +549,34 @@ impl BloomTransferEngine {
                     filter_cache.insert((source, activation.snapshot.clone()), Arc::clone(&filter));
                     filter
                 };
-                if let [key] = activation.edge.source_keys.as_slice()
-                    && let Some(col) = key.downcast_ref::<Column>()
-                    && let Some(bound) = filter.compact_integer_ndv()
+                let source_signature = key_signature(&activation.edge.source_keys);
+                if !source_signature.is_empty()
+                    && source_signature.len() == activation.edge.source_keys.len()
                 {
-                    tables[source].key_domains.insert(col.index(), bound);
+                    built_key_filters.insert((source, source_signature), Arc::clone(&filter));
                 }
                 let cascade = CascadeFilter {
                     keys: activation.edge.destination_keys.clone(),
                     filter,
                     lineage: activation.snapshot.clone(),
                 };
-                if install_cascade_filter(&mut tables[activation.edge.destination], cascade) {
+                let destination = activation.edge.destination;
+                let all_pass = built_key_filters
+                    .get(&(destination, key_signature(&cascade.keys)))
+                    .is_some_and(|previous| {
+                        filter_accepts_handoff(&tables[destination], &cascade, previous)
+                    });
+                if all_pass && self.config.log_transfer_steps {
+                    eprintln!(
+                        "  [covered-filter] source={} destination={} rows={}",
+                        source,
+                        destination,
+                        tables[destination].handoff.as_ref().unwrap().row_count()
+                    );
+                }
+                // A physical no-op still carries new lineage and must refresh
+                // destination estimates and eligibility just like any transfer.
+                if all_pass || install_cascade_filter(&mut tables[destination], cascade) {
                     affected
                         .entry(activation.edge.destination)
                         .or_insert_with(|| activation.edge.clone());
@@ -758,12 +779,13 @@ impl BloomTransferEngine {
             compact_handoff(
                 &mut tables[id],
                 random_state,
-                services.context.session_config().batch_size(),
-            )?;
+                &services.context,
+                services.log_steps,
+            )
+            .await?;
             let Some(handoff) = tables[id].handoff.take() else {
                 return internal_err!("missing Bloom materialization for table {id}");
             };
-            let mut domains = Vec::new();
             let replacement = match handoff {
                 TransferHandoff::FullRows(mut data) => {
                     let reservation = data.reservation.take().ok_or_else(|| {
@@ -780,24 +802,6 @@ impl BloomTransferEngine {
                         &services.context,
                         Some(reservation),
                     )?;
-                    let table = &mut tables[id];
-                    for probe in table
-                        .pending_filters
-                        .iter()
-                        .take(table.applied_filter_count)
-                    {
-                        if let [key] = probe.keys.as_slice()
-                            && let Some(col) = key.downcast_ref::<Column>()
-                            && let Some(bound) = probe.filter.compact_integer_ndv()
-                        {
-                            table
-                                .key_domains
-                                .entry(col.index())
-                                .and_modify(|v| *v = (*v).min(bound))
-                                .or_insert(bound);
-                        }
-                    }
-                    domains.extend(table.key_domains.iter().map(|(&col, &bound)| (col, bound)));
                     collection.into_exec(format!("table-{id}"), data.properties)?
                 }
                 TransferHandoff::RowLocations { data, layout, .. } => {
@@ -816,7 +820,7 @@ impl BloomTransferEngine {
                     layout.rewrite_formal_plan(formal, &data.partitions)?
                 }
             };
-            replacements.push((graph.tables[id].path.clone(), replacement, domains));
+            replacements.push((graph.tables[id].path.clone(), replacement));
         }
 
         for id in direct_handoff_ids {
@@ -824,7 +828,9 @@ impl BloomTransferEngine {
                 Arc::clone(&graph.tables[id].plan),
                 &tables[id].pending_filters,
                 services.context.as_ref(),
-                services.parquet_membership_placement,
+                services
+                    .parquet_membership_placement
+                    .for_estimated_rows(tables[id].estimated_rows, tables[id].baseline_rows),
             )?;
             if self.config.log_transfer_steps {
                 eprintln!(
@@ -833,41 +839,29 @@ impl BloomTransferEngine {
                     tables[id].pending_filters.len()
                 );
             }
-            replacements.push((graph.tables[id].path.clone(), replacement, Vec::new()));
+            replacements.push((graph.tables[id].path.clone(), replacement));
         }
 
         // Paths come from P0, whose dynamic-filter options only change scan
         // expressions, not the physical operator tree. Apply the table
         // replacements to the separately planned native formal tree so all
         // untouched scans keep their join-owned runtime filters.
-        let mut rewritten = formal_plan;
-        replacements.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.len()));
-        let use_key_domains = replacements
-            .iter()
-            .any(|(_, _, domains)| !domains.is_empty());
-        if use_key_domains
-            || (!replacements.is_empty() && join_order::has_join_chain(&transfer_plan)?)
+        replacements.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        if self.config.safe_join_reordering
+            && !replacements.is_empty()
+            && join_order::has_join_chain(&transfer_plan)?
         {
             let mut candidate = transfer_plan;
-            for (path, replacement, domains) in &replacements {
-                let input = crate::collection::BloomCollectionSource::with_key_domains(
-                    replacement,
-                    domains,
-                );
-                candidate = replace_at_path(candidate, path, input)?;
+            for (path, replacement) in &replacements {
+                candidate = replace_at_path(candidate, path, Arc::clone(replacement))?;
             }
-            let limit = services
-                .context
-                .session_config()
-                .options()
-                .optimizer
-                .hash_join_single_partition_threshold_rows;
-            let decision = join_order::optimize_join_orders(candidate, limit, use_key_domains)?;
-            if decision.transformed {
-                return Ok((decision.data, true));
+            let ordering = join_order::optimize_join_orders(candidate)?;
+            if ordering.transformed {
+                return Ok((ordering.data, true));
             }
         }
-        for (path, replacement, _) in replacements {
+        let mut rewritten = formal_plan;
+        for (path, replacement) in replacements {
             rewritten = replace_at_path(rewritten, &path, replacement)?;
         }
         Ok((rewritten, false))
@@ -884,7 +878,7 @@ async fn initialize_tables(
     parquet_layouts: Arc<ParquetLayoutCache>,
     context: Arc<TaskContext>,
 ) -> Result<Vec<TableRuntime>> {
-    let jobs = graph.tables.iter().map(|table| {
+    let jobs = graph.tables.iter().enumerate().map(|(table_id, table)| {
         let samples = Arc::clone(&samples);
         let parquet_layouts = Arc::clone(&parquet_layouts);
         let task_context = Arc::clone(&context);
@@ -900,6 +894,7 @@ async fn initialize_tables(
                     config.sample_rows,
                     SamplingOptions {
                         mode: config.sampling_mode,
+                        profile_filters: config.filter_cost_rows_per_ms > 0.0,
                         instant_parquet_row_groups: config.instant_parquet_row_groups,
                         log_steps: config.log_transfer_steps,
                     },
@@ -930,11 +925,22 @@ async fn initialize_tables(
             } else {
                 statistics_estimate.unwrap_or(base_estimate) as f64
             };
+            let local_filter_ms = sample.as_ref().map_or(0.0, |sample| {
+                sample.filter_compute_ms
+                    * sample.estimation_population_rows().unwrap_or(base_estimate) as f64
+                    / sample.input_rows.max(1) as f64
+            });
+            if config.log_transfer_steps {
+                eprintln!(
+                    "  [filter-profile] table={} input_rows={} output_rows={:.0} filter_ms={:.3}",
+                    table_id, base_estimate, initial_estimate, local_filter_ms
+                );
+            }
             Ok::<_, DataFusionError>(TableRuntime {
-                key_domains: BTreeMap::new(),
                 initial_estimate,
                 estimated_rows: initial_estimate,
                 baseline_rows: (base_estimate as f64).max(initial_estimate),
+                local_filter_ms,
                 pending_filters: vec![],
                 applied_filter_count: 0,
                 sample,
