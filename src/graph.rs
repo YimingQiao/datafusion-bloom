@@ -319,7 +319,7 @@ fn contains_any_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// Identify physical wrappers that may change rows or ordering but not column
 /// identity.
-fn is_identity_wrapper(name: &str) -> bool {
+pub(crate) fn is_identity_wrapper(name: &str) -> bool {
     matches!(
         name,
         "BufferExec"

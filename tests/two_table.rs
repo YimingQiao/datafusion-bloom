@@ -209,6 +209,40 @@ async fn empty_join_input_is_left_safe() -> Result<()> {
 }
 
 #[tokio::test]
+async fn folds_exact_empty_handoffs_below_count() -> Result<()> {
+    let ctx = context_with_bloom()?;
+    register_tables(&ctx)?;
+
+    for sql in [
+        "SELECT COUNT(*) AS matches FROM left_table l
+         JOIN right_table r ON l.id = r.id WHERE r.right_value = 'missing'",
+        "SELECT COUNT(*) AS matches FROM left_table l
+         LEFT SEMI JOIN (SELECT id FROM right_table WHERE right_value = 'missing') r
+         ON l.id = r.id",
+        "SELECT COUNT(*) AS matches
+         FROM (SELECT id FROM left_table WHERE left_value = 'missing') l
+         RIGHT SEMI JOIN right_table r ON l.id = r.id",
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let formatted = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(formatted.contains("label=empty-join"), "{formatted}");
+        assert!(!formatted.contains("HashJoinExec"), "{formatted}");
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let count = batches
+            .iter()
+            .find(|batch| batch.num_rows() == 1)
+            .unwrap()
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(count.value(0), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn leaves_unsupported_outer_join_untouched() -> Result<()> {
     let ctx = context_with_bloom()?;
     register_tables(&ctx)?;

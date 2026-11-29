@@ -86,3 +86,50 @@ pub(super) fn replace_at_path(
     children[index] = replace_at_path(Arc::clone(&children[index]), rest, replacement)?;
     replace_children_if_necessary(plan, children)
 }
+
+/// Fold the highest join proved empty by an exact handoff, preserving the
+/// schema and partitioning required by the remaining native plan.
+pub(super) fn collapse_empty_join(
+    root: &Arc<dyn ExecutionPlan>,
+    path: &[usize],
+    context: &TaskContext,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    use datafusion::logical_expr::JoinType;
+    use datafusion::physical_plan::joins::HashJoinExec;
+
+    let mut ancestors = Vec::with_capacity(path.len());
+    let mut node = root;
+    for &index in path {
+        let Some(child) = node.children().get(index).copied() else {
+            return Ok(None);
+        };
+        ancestors.push(node);
+        node = child;
+    }
+
+    let mut highest = None;
+    for (depth, plan) in ancestors.into_iter().enumerate().rev() {
+        if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+            && matches!(
+                join.join_type(),
+                JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
+            )
+        {
+            highest = Some((depth, plan));
+        } else if plan.children().len() != 1
+            || !(crate::graph::is_identity_wrapper(plan.name())
+                || plan.downcast_ref::<ProjectionExec>().is_some())
+        {
+            break;
+        }
+    }
+
+    let Some((depth, join)) = highest else {
+        return Ok(None);
+    };
+    let partitions = vec![vec![]; join.output_partitioning().partition_count()];
+    let empty =
+        BloomCollection::try_new(partitions, join.schema(), 0, 0, "empty-join", context, None)?
+            .into_exec("empty-join", Some(Arc::clone(join.properties())))?;
+    replace_at_path(Arc::clone(root), &path[..depth], empty).map(Some)
+}

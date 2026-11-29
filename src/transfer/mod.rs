@@ -481,10 +481,15 @@ impl BloomTransferEngine {
                 );
             }
 
-            // This is an exact table-operator result, not a sampling estimate.
-            // An empty input makes its inner-join subtree empty, so scanning
-            // pending destinations cannot improve formal execution.
+            // Only an exact handoff can prove an empty join.
             if source_rows == 0 {
+                if let Some(plan) = collapse_empty_join(
+                    &formal_plan,
+                    &graph.tables[source].path,
+                    &handoff_services.context,
+                )? {
+                    return Ok((plan, false));
+                }
                 for table in &mut tables {
                     table.pending_filters.clear();
                     table.applied_filter_count = 0;
