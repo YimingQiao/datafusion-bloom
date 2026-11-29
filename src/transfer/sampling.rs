@@ -5,6 +5,7 @@
 //! depend on a sampled rowset.
 
 use super::*;
+use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 
 mod evidence;
 mod instant;
@@ -141,9 +142,9 @@ fn sampled_filter_compute_ns(plan: &Arc<dyn ExecutionPlan>) -> usize {
             .sum::<usize>()
 }
 
-/// Reuse raw Parquet rows across queries while applying each query's pushed
-/// predicate and projection after the cache boundary. Cached data therefore
-/// remains source-specific rather than query-specific.
+/// Cache raw sampled values for the columns used by the scan. Filters and
+/// output expressions are evaluated after lookup, so different predicates
+/// can share a sample when their source and column set agree.
 async fn prepared_parquet_sample(
     source_plan: &Arc<dyn ExecutionPlan>,
     target_rows: usize,
@@ -164,7 +165,31 @@ async fn prepared_parquet_sample(
         return Ok(None);
     }
 
-    let key = prepared_parquet_sample_key(base, target_rows);
+    let source_schema = parquet_source.table_schema().table_schema();
+    let predicate = parquet_source.filter();
+    let projection = parquet_source.projection();
+    let columns = projection.as_ref().and_then(|projection| {
+        let exprs = projection
+            .as_ref()
+            .iter()
+            .map(|expr| &expr.expr)
+            .chain(predicate.iter());
+        let mut indices = BTreeSet::new();
+        for expr in exprs {
+            for column in collect_columns(expr) {
+                if source_schema.index_of(column.name()).ok() != Some(column.index()) {
+                    return None;
+                }
+                indices.insert(column.index());
+            }
+        }
+        (!indices.is_empty() && indices.len() < source_schema.fields().len())
+            .then(|| indices.into_iter().collect::<Vec<_>>())
+    });
+    let mut key = prepared_parquet_sample_key(base, target_rows);
+    if let Some(indices) = &columns {
+        key.push_str(&format!("|columns={indices:?}"));
+    }
     let prepared = samples
         .get_or_try_init(key, || async {
             let (files, _, _) = scattered_sample_files(base, target_rows, 256, parquet_layouts)?;
@@ -187,6 +212,7 @@ async fn prepared_parquet_sample(
                         .map(|file| FileGroup::new(vec![file]))
                         .collect(),
                 )
+                .with_projection_indices(columns.clone())?
                 .with_limit(None)
                 .with_preserve_order(true)
                 .build();
@@ -201,18 +227,31 @@ async fn prepared_parquet_sample(
     let memory =
         MemorySourceConfig::try_new_exec(&prepared.partitions, Arc::clone(&prepared.schema), None)?
             as Arc<dyn ExecutionPlan>;
-    let sampled = if let Some(predicate) = parquet_source.filter() {
-        Arc::new(FilterExec::try_new(predicate, memory)?) as Arc<dyn ExecutionPlan>
+    let bind = |expr: Arc<dyn PhysicalExpr>| {
+        if columns.is_some() {
+            reassign_expr_columns(expr, prepared.schema.as_ref())
+        } else {
+            Ok(expr)
+        }
+    };
+    let sampled = if let Some(predicate) = predicate {
+        Arc::new(FilterExec::try_new(bind(predicate)?, memory)?) as Arc<dyn ExecutionPlan>
     } else {
         memory
     };
-    let Some(projection) = parquet_source.projection() else {
+    let Some(projection) = projection else {
         return Ok(Some((sampled, prepared.input_rows)));
     };
     let expressions = projection
         .as_ref()
         .iter()
-        .map(|expression| (Arc::clone(&expression.expr), expression.alias.clone()));
+        .map(|expression| {
+            Ok((
+                bind(Arc::clone(&expression.expr))?,
+                expression.alias.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let projected =
         Arc::new(ProjectionExec::try_new(expressions, sampled)?) as Arc<dyn ExecutionPlan>;
     Ok(Some((projected, prepared.input_rows)))
