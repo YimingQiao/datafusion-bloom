@@ -842,9 +842,11 @@ impl BloomTransferEngine {
         // untouched scans keep their join-owned runtime filters.
         let mut rewritten = formal_plan;
         replacements.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.len()));
-        if replacements
+        let use_key_domains = replacements
             .iter()
-            .any(|(_, _, domains)| !domains.is_empty())
+            .any(|(_, _, domains)| !domains.is_empty());
+        if use_key_domains
+            || (!replacements.is_empty() && join_order::has_join_chain(&transfer_plan)?)
         {
             let mut candidate = transfer_plan;
             for (path, replacement, domains) in &replacements {
@@ -860,7 +862,7 @@ impl BloomTransferEngine {
                 .options()
                 .optimizer
                 .hash_join_single_partition_threshold_rows;
-            let decision = join_order::reduce_oversized_builds(candidate, limit)?;
+            let decision = join_order::optimize_join_orders(candidate, limit, use_key_domains)?;
             if decision.transformed {
                 return Ok((decision.data, true));
             }
