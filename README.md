@@ -46,13 +46,12 @@ join-key membership across the graph and produces compact table handoffs.
 **Join** substitutes those handoffs into DataFusion's already optimized plan
 and runs its stock joins, aggregates, exchanges, and output operators.
 
-Transfer can reveal that a join key has very few distinct values even when both
-inputs retain many rows. Bloom supplies these observed domain bounds to the
-physical planner. When an inner join would build a large hash table on such
-an intermediate result, Bloom considers joining the other two inputs first
-using their existing equality predicates. It changes the join order when the
-estimated intermediate shrinks substantially. If the order stays the same,
-it can still build the hash table on the smaller input.
+For an acyclic inner-equijoin scope, Bloom checks whether each intermediate join
+can form a connected subtree of a valid join tree. An unsafe order is rebuilt
+directly from a valid join tree, using post-transfer row estimates to prioritize
+its edges and select hash build sides. Bloom also exposes observed key-domain
+bounds for build-side selection. The bound on intermediate cardinality for a
+safe order applies after exact full reduction.
 
 ## What Bloom adds
 
