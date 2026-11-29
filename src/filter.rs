@@ -19,6 +19,8 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 #[derive(Debug)]
 pub(crate) struct TransferBloomFilter {
     storage: FilterStorage,
+    /// Exact integer values at positions in a composite join key.
+    pub(crate) component_constants: Vec<(usize, i128)>,
     _reservation: Option<MemoryReservation>,
 }
 
@@ -69,6 +71,7 @@ impl TransferBloomFilter {
     pub(crate) fn single_hash(hash: u64) -> Self {
         Self {
             storage: FilterStorage::SingleHash(hash),
+            component_constants: Vec::new(),
             _reservation: None,
         }
     }
@@ -78,6 +81,7 @@ impl TransferBloomFilter {
         let shape = BloomShape::for_capacity(expected_items, false_positive_rate).unwrap();
         Self {
             storage: FilterStorage::Bloom(BloomFilter::new(shape).unwrap()),
+            component_constants: Vec::new(),
             _reservation: None,
         }
     }
@@ -105,6 +109,7 @@ impl TransferBloomFilter {
                         .map(|_| SectorWord(AtomicU32::new(0)))
                         .collect(),
                 ),
+                component_constants: Vec::new(),
                 _reservation: Some(reservation),
             });
         }
@@ -112,6 +117,7 @@ impl TransferBloomFilter {
             storage: FilterStorage::Bloom(
                 BloomFilter::new(shape).map_err(datafusion::common::DataFusionError::Execution)?,
             ),
+            component_constants: Vec::new(),
             _reservation: Some(reservation),
         })
     }
@@ -130,6 +136,7 @@ impl TransferBloomFilter {
                 minimum,
                 maximum,
             },
+            component_constants: Vec::new(),
             _reservation: None,
         })
     }
@@ -163,6 +170,7 @@ impl TransferBloomFilter {
                 minimum,
                 maximum,
             },
+            component_constants: Vec::new(),
             _reservation: Some(reservation),
         }))
     }
@@ -522,8 +530,13 @@ impl TransferBloomFilter {
                 }
             }
         };
+        let mut component_constants = self.component_constants.clone();
+        component_constants.extend_from_slice(&other.component_constants);
+        component_constants.sort_unstable();
+        component_constants.dedup();
         Some(Self {
             storage,
+            component_constants,
             _reservation: reservation,
         })
     }
@@ -614,6 +627,7 @@ mod tests {
                     .map(|_| SectorWord(AtomicU32::new(0)))
                     .collect(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         let mut a = make();
@@ -645,12 +659,14 @@ mod tests {
             storage: FilterStorage::Sector(
                 (0..1024).map(|_| SectorWord(AtomicU32::new(0))).collect(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         let mut serial = TransferBloomFilter {
             storage: FilterStorage::Sector(
                 (0..1024).map(|_| SectorWord(AtomicU32::new(0))).collect(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         let hash = |i: u64| i.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);
@@ -712,6 +728,7 @@ mod tests {
         use super::{BloomFilter, BloomShape, FilterStorage};
         let make = |bits, probes| TransferBloomFilter {
             storage: FilterStorage::Bloom(BloomFilter::new(BloomShape { bits, probes }).unwrap()),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         for (small, large) in [(64, 64), (64, 1024), (512, 128)] {
@@ -790,10 +807,12 @@ mod tests {
                         .unwrap();
                         let old = TransferBloomFilter {
                             storage: FilterStorage::Bloom(old),
+                            component_constants: Vec::new(),
                             _reservation: None,
                         };
                         let new = TransferBloomFilter {
                             storage: FilterStorage::Bloom(new),
+                            component_constants: Vec::new(),
                             _reservation: None,
                         };
                         assert!(new.covers_inserted_keys(&old));
@@ -814,6 +833,7 @@ mod tests {
                 BloomFilter::from_words(BloomShape { bits, probes }, vec![word; bits / 64])
                     .unwrap(),
             ),
+            component_constants: Vec::new(),
             _reservation: None,
         };
         assert!(make(64, 3, 7).covers_inserted_keys(&make(256, 7, 3)));

@@ -508,7 +508,7 @@ impl BloomTransferEngine {
                     "missing Bloom materialization for filter source {source}"
                 ))
             })?;
-            let (built, membership_workers) = build_transfer_filters(
+            let (mut built, membership_workers) = build_transfer_filters(
                 handoff,
                 &build_specs,
                 &random_state,
@@ -516,6 +516,7 @@ impl BloomTransferEngine {
                 handoff_services.context.as_ref(),
             )
             .await?;
+            attach_component_constants(&build_specs, &mut built);
             if self.config.log_transfer_steps {
                 eprintln!(
                     "  [build] distinct={} cache_hits={} workers={} elapsed_ms={:.3}",

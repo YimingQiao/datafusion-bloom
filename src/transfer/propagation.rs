@@ -304,6 +304,48 @@ pub(super) fn prepare_activations(
     Ok((activations, build_specs))
 }
 
+/// Reuse exact scalar bounds from the same sender and build round to prune
+/// storage on individual columns of a composite edge.
+pub(super) fn attach_component_constants(
+    specs: &[JoinKeySpec],
+    filters: &mut [Arc<TransferBloomFilter>],
+) {
+    if !specs.iter().any(|keys| keys.len() > 1) {
+        return;
+    }
+    let constants: HashMap<_, _> = specs
+        .iter()
+        .zip(filters.iter())
+        .filter_map(|(keys, filter)| {
+            let [key] = keys.as_slice() else {
+                return None;
+            };
+            let column = key.downcast_ref::<Column>()?;
+            let (lower, upper) = filter.integer_bounds()?;
+            (lower == upper).then_some((column.index(), lower))
+        })
+        .collect();
+    if constants.is_empty() {
+        return;
+    }
+    for (keys, filter) in specs.iter().zip(filters) {
+        if keys.len() > 1
+            && let Some(filter) = Arc::get_mut(filter)
+        {
+            filter.component_constants = keys
+                .iter()
+                .enumerate()
+                .filter_map(|(position, key)| {
+                    let column = key.downcast_ref::<Column>()?;
+                    constants
+                        .get(&column.index())
+                        .map(|&value| (position, value))
+                })
+                .collect();
+        }
+    }
+}
+
 /// Build every distinct outgoing structure in two shared passes over the
 /// materialized source: one for integer min/max and one for insertion.
 /// Physical source partitions are assigned to a bounded number of Tokio tasks,
