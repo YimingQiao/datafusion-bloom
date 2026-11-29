@@ -205,6 +205,19 @@ cargo bench --bench workload -- \
   --parquet-pushdown --predicate-cache-size 0
 ```
 
+## CEB-Stack with existing Parquet data
+
+Use `--workload ceb-stack` with the local Parquet and SQL directories:
+
+```bash
+BENCH_DF_MEMORY_BYTES=137438953472 cargo bench --locked --bench workload -- \
+  --workload ceb-stack --data-dir /path/to/parquet --query-dir /path/to/queries \
+  --threads 8 --warmups 1 --runs 1 --utf8view
+```
+
+`BENCH_DF_MEMORY_BYTES` sets the memory-pool limit for each DataFusion session.
+Add `--warmup-only` to execute only the warmups and omit timing rows and totals.
+
 ## Diagnostics
 
 `--log-transfer` prints table estimates, excitation rounds, policy decisions,

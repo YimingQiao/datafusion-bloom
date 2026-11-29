@@ -64,6 +64,7 @@ const STATS_CEB_TABLES: &[&str] = &[
 enum Workload {
     Job,
     CebImdb,
+    CebStack,
     StatsCeb,
     Tpch,
 }
@@ -73,9 +74,12 @@ impl Workload {
         match value {
             "job" => Self::Job,
             "ceb-imdb" | "ceb_imdb" | "ceb" => Self::CebImdb,
+            "ceb-stack" | "ceb_stack" => Self::CebStack,
             "stats-ceb" | "stats_ceb" | "stats" => Self::StatsCeb,
             "tpch" => Self::Tpch,
-            _ => panic!("--workload must be job, ceb-imdb, stats-ceb, or tpch, got {value}"),
+            _ => panic!(
+                "--workload must be job, ceb-imdb, ceb-stack, stats-ceb, or tpch, got {value}"
+            ),
         }
     }
 
@@ -83,6 +87,7 @@ impl Workload {
         match self {
             Self::Job => "job",
             Self::CebImdb => "ceb-imdb",
+            Self::CebStack => "ceb-stack",
             Self::StatsCeb => "stats-ceb",
             Self::Tpch => "tpch",
         }
@@ -100,6 +105,18 @@ impl Workload {
         }
         match self {
             Self::Job | Self::CebImdb => JOB_TABLES,
+            Self::CebStack => &[
+                "account",
+                "answer",
+                "badge",
+                "comment",
+                "post_link",
+                "question",
+                "site",
+                "so_user",
+                "tag",
+                "tag_question",
+            ],
             Self::StatsCeb => STATS_CEB_TABLES,
             Self::Tpch => TPCH_TABLES,
         }
@@ -120,6 +137,7 @@ struct Options {
     safe_join_reordering: bool,
     reoptimize: bool,
     warmups: usize,
+    warmup_only: bool,
     runs: usize,
     show_plan: bool,
     show_metrics: bool,
@@ -159,6 +177,7 @@ impl Options {
         let mut safe_join_reordering = true;
         let mut reoptimize = false;
         let mut warmups = 1;
+        let mut warmup_only = false;
         let mut runs = 5;
         let mut show_plan = false;
         let mut show_metrics = false;
@@ -242,6 +261,7 @@ impl Options {
                 "--excitation-threshold" => {
                     excitation_threshold = parse(&flag, &next_value(&mut arguments, &flag))
                 }
+                "--warmup-only" => warmup_only = true,
                 "--warmups" => warmups = parse(&flag, &next_value(&mut arguments, &flag)),
                 "--runs" => runs = parse(&flag, &next_value(&mut arguments, &flag)),
                 "--help" | "-h" => {
@@ -266,7 +286,11 @@ impl Options {
             excitation_threshold > 0.0 && excitation_threshold <= 1.0,
             "excitation threshold must be greater than zero and at most one"
         );
-        assert!(runs > 0, "runs must be greater than zero");
+        assert!(runs > 0 || warmup_only, "runs must be greater than zero");
+        assert!(
+            !warmup_only || (warmups > 0 && !plan_only && !handoff_audit),
+            "--warmup-only requires warmups and a query execution mode"
+        );
         assert!(
             usize::from(reader_membership)
                 + usize::from(post_scan_membership)
@@ -296,6 +320,7 @@ impl Options {
         let data_dir = data_dir.unwrap_or_else(|| match workload {
             Workload::Job => manifest.join("benchmark_data/job/parquet"),
             Workload::CebImdb => manifest.join("benchmark_data/job/parquet-largeutf8"),
+            Workload::CebStack => manifest.join("benchmark_data/ceb-stack/parquet"),
             Workload::StatsCeb => manifest.join("benchmark_data/stats-ceb/parquet"),
             Workload::Tpch => {
                 manifest.join(format!("benchmark_data/tpch/sf{scale_factor}/parquet"))
@@ -303,6 +328,7 @@ impl Options {
         });
         let query_dir = query_dir.unwrap_or_else(|| match workload {
             Workload::CebImdb => manifest.join("benchmark_data/ceb-imdb/queries"),
+            Workload::CebStack => manifest.join("benchmark_data/ceb-stack/queries"),
             Workload::StatsCeb => manifest.join("benchmark_data/stats-ceb/queries"),
             Workload::Job | Workload::Tpch => manifest
                 .join("benchmark")
@@ -323,6 +349,7 @@ impl Options {
             safe_join_reordering,
             reoptimize,
             warmups,
+            warmup_only,
             runs,
             show_plan,
             show_metrics,
@@ -572,6 +599,10 @@ async fn run(options: Options) -> Result<()> {
             verify(&query.name, &left, &right)?;
         }
 
+        if options.warmup_only {
+            continue;
+        }
+
         let mut baseline_runs = Vec::with_capacity(options.runs);
         let mut bloom_runs = Vec::with_capacity(options.runs);
         for run in 0..options.runs {
@@ -641,6 +672,11 @@ async fn run(options: Options) -> Result<()> {
         summaries.push(summary);
     }
 
+    if options.warmup_only {
+        println!("Warmups completed for {} queries", queries.len());
+        return Ok(());
+    }
+
     print_totals(&summaries);
     Ok(())
 }
@@ -690,6 +726,10 @@ async fn run_baseline_only(
             verify_bloom_run(&query.name, &mut expected, &measurement)?;
         }
 
+        if options.warmup_only {
+            continue;
+        }
+
         let mut runs = Vec::with_capacity(options.runs);
         for _ in 0..options.runs {
             let measurement = measure(baseline, &query.sql, options.show_metrics).await?;
@@ -715,6 +755,11 @@ async fn run_baseline_only(
             );
         }
     }
+    if options.warmup_only {
+        println!("Warmups completed for {} queries", queries.len());
+        return Ok(());
+    }
+
     println!("\nTOTAL\tbaseline_median_sum_ms={total_ms:.3}");
     Ok(())
 }
@@ -774,6 +819,10 @@ async fn run_bloom_only(
             verify_bloom_run(&query.name, &mut expected, &measurement)?;
         }
 
+        if options.warmup_only {
+            continue;
+        }
+
         let mut runs = Vec::with_capacity(options.runs);
         for _ in 0..options.runs {
             let measurement = measure(bloom, &query.sql, options.show_metrics).await?;
@@ -823,6 +872,11 @@ async fn run_bloom_only(
             );
         }
     }
+    if options.warmup_only {
+        println!("Warmups completed for {} queries", queries.len());
+        return Ok(());
+    }
+
     println!("\nTOTAL\tbloom_median_sum_ms={total_ms:.3}");
     Ok(())
 }
@@ -1022,9 +1076,23 @@ async fn make_context(
             .parquet
             .force_filter_selections = true;
     }
-    let mut state = SessionStateBuilder::new_with_default_features()
-        .with_config(config)
-        .build();
+    let mut builder = SessionStateBuilder::new_with_default_features().with_config(config);
+    if let Ok(bytes) = env::var("BENCH_DF_MEMORY_BYTES") {
+        let limit = bytes
+            .parse::<usize>()
+            .map_err(|error| DataFusionError::Configuration(error.to_string()))?;
+        if limit == 0 {
+            return Err(DataFusionError::Configuration(
+                "BENCH_DF_MEMORY_BYTES must be positive".into(),
+            ));
+        }
+        builder = builder.with_runtime_env(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_limit(limit, 1.0)
+                .build_arc()?,
+        );
+    }
+    let mut state = builder.build();
     if bloom {
         let mut bloom_config = BloomConfig::default().with_all_bounded_sources();
         bloom_config.excitation_threshold = options.excitation_threshold;
@@ -1502,7 +1570,7 @@ fn print_help() {
     println!(
         "Usage: cargo bench --bench workload -- [OPTIONS]\n\
          \n\
-         --workload job|ceb-imdb|stats-ceb|tpch Workload (default: job)\n\
+         --workload job|ceb-imdb|ceb-stack|stats-ceb|tpch Workload (default: job)\n\
          --data-dir PATH           Parquet root (defaults inside benchmark_data)\n\
          --query-dir PATH          SQL directory (defaults inside benchmark)\n\
          --queries NAMES           Comma-separated stems, e.g. 1a,6a (default: all)\n\
@@ -1515,6 +1583,7 @@ fn print_help() {
          --reoptimize              Diagnostic physical re-optimization pass\n\
          --no-safe-join-reordering  Preserve the native join order after transfer\n\
          --filter-cost-rows-per-ms F  Weight sampled filter CPU work (default: 0)\n\
+         --warmup-only             Execute warmups without reporting timings\n\
          --warmups N               Untimed pairs per query (default: 1)\n\
          --runs N                  Timed pairs per query (default: 5)\n\
          --row-locations           Enable experimental cost-based row-location handoffs\n\
