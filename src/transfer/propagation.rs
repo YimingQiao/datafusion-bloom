@@ -7,6 +7,7 @@ use crate::compat::is_resource_exhausted;
 /// complete copy. Bound that tradeoff independently of propagation policy.
 const MAX_PARALLEL_MEMBERSHIP_BYTES: usize = 64 * 1024 * 1024;
 const MIN_ROWS_PER_MEMBERSHIP_WORKER: usize = 32 * 1024;
+const MAX_SMALL_COMPOSITE_ROWS: usize = 2048;
 
 struct IntegerBounds {
     integral: Vec<bool>,
@@ -405,7 +406,11 @@ pub(super) async fn build_transfer_filters(
         }
     };
 
+    let small_keys = (max_workers == 1
+        && (2..=MAX_SMALL_COMPOSITE_ROWS).contains(&source.row_count()))
+    .then_some(keys.as_slice());
     let mut filters = allocate_transfer_filters(
+        small_keys,
         &integral,
         &bounds,
         source.row_count(),
@@ -470,6 +475,7 @@ pub(super) async fn build_transfer_filters(
     let mut worker_filters = vec![filters];
     for _ in 1..worker_count {
         match allocate_transfer_filters(
+            None,
             &integral,
             &bounds,
             source.row_count(),
@@ -525,6 +531,7 @@ pub(super) async fn build_transfer_filters(
 }
 
 fn allocate_transfer_filters(
+    small_keys: Option<&[JoinKeySpec]>,
     integral: &[bool],
     bounds: &[Option<(i128, i128)>],
     row_count: usize,
@@ -533,6 +540,16 @@ fn allocate_transfer_filters(
 ) -> Result<Vec<TransferBloomFilter>> {
     let mut filters = Vec::with_capacity(bounds.len());
     for (index, bounds) in bounds.iter().enumerate() {
+        if small_keys.is_some_and(|keys| keys[index].len() > 1) {
+            match TransferBloomFilter::try_small_fingerprints(row_count, context) {
+                Ok(filter) => {
+                    filters.push(filter);
+                    continue;
+                }
+                Err(error) if is_resource_exhausted(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let dense = if integral[index]
             && let Some((minimum, maximum)) = bounds
             && let Some(max_bits) = dense_integer_bits(*minimum, *maximum, row_count)
