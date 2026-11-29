@@ -7,7 +7,11 @@ use super::super::parquet_layout::{ParquetFileLayout, ParquetLayoutCache, canoni
 use super::super::*;
 use super::SampledTable;
 use datafusion::datasource::physical_plan::parquet::{
-    ParquetFileMetrics, RowGroupAccessPlanFilter,
+    ParquetFileMetrics, RowGroupAccessPlanFilter, apply_file_schema_type_coercions,
+};
+use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion::physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory, replace_columns_with_literals,
 };
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -111,7 +115,12 @@ fn stratified_row_group_sample_files(
     for (file_index, file) in files.iter().enumerate() {
         let layout = parquet_layouts.file_layout(file)?;
         let rows = layout.row_group_rows();
-        let candidates = candidate_row_groups(parquet_source, file, &layout)?;
+        let candidates = candidate_row_groups(
+            parquet_source,
+            file,
+            &layout,
+            config.expr_adapter_factory.as_deref(),
+        )?;
         for (group_index, (&rows, candidate)) in rows.iter().zip(candidates).enumerate() {
             if candidate && rows > 0 {
                 groups.push(SampleRowGroup {
@@ -198,16 +207,68 @@ fn candidate_row_groups(
     parquet_source: &ParquetSource,
     file: &datafusion_datasource::PartitionedFile,
     layout: &ParquetFileLayout,
+    adapter_factory: Option<&dyn PhysicalExprAdapterFactory>,
 ) -> Result<Vec<bool>> {
     let row_group_count = layout.row_group_rows().len();
     let Some(predicate) = parquet_source.filter() else {
         return Ok(vec![true; row_group_count]);
     };
-    if !parquet_source.table_parquet_options().global.pruning {
+    let options = &parquet_source.table_parquet_options().global;
+    let table_schema = parquet_source.table_schema();
+    // These cases require context supplied by the file opener.
+    if !options.pruning
+        || options.coerce_int96.is_some()
+        || !table_schema.virtual_columns().is_empty()
+        || parquet_source.parquet_file_reader_factory().is_some()
+    {
         return Ok(vec![true; row_group_count]);
     }
+
+    let partition_columns = table_schema.table_partition_cols();
+    if partition_columns.len() != file.partition_values.len() {
+        return Ok(vec![true; row_group_count]);
+    }
+    let predicate = if partition_columns.is_empty() {
+        predicate
+    } else {
+        let literals = partition_columns
+            .iter()
+            .zip(&file.partition_values)
+            .map(|(field, value)| (field.name().as_str(), value))
+            .collect();
+        let Ok(predicate) = replace_columns_with_literals(predicate, &literals) else {
+            return Ok(vec![true; row_group_count]);
+        };
+        predicate
+    };
+
+    let logical = table_schema.file_schema();
+    let file_schema = layout.arrow_schema();
+    let same_fields = logical.fields() == file_schema.fields();
+    let schema = if same_fields {
+        Arc::clone(file_schema)
+    } else {
+        apply_file_schema_type_coercions(logical, file_schema)
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(file_schema))
+    };
+    // Equal fields keep the predicate's column indices and types valid.
+    let predicate = if same_fields && partition_columns.is_empty() && adapter_factory.is_none() {
+        predicate
+    } else {
+        let factory = adapter_factory.unwrap_or(&DefaultPhysicalExprAdapterFactory);
+        let Ok(predicate) = factory
+            .create(Arc::clone(logical), Arc::clone(&schema))
+            .and_then(|adapter| adapter.rewrite(predicate))
+            .and_then(|predicate| PhysicalExprSimplifier::new(&schema).simplify(predicate))
+        else {
+            return Ok(vec![true; row_group_count]);
+        };
+        predicate
+    };
     let Ok(predicate) = PruningPredicateBuilder::new()
-        .with_file_schema(Arc::clone(layout.arrow_schema()))
+        .with_file_schema(Arc::clone(&schema))
+        .with_max_in_list_size(parquet_source.max_in_list_size())
         .try_build(predicate)
     else {
         return Ok(vec![true; row_group_count]);
@@ -220,7 +281,7 @@ fn candidate_row_groups(
     let metrics = ParquetFileMetrics::new(0, file.object_meta.location.as_ref(), &metrics_set);
     let mut plan = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(row_group_count));
     plan.prune_by_statistics(
-        layout.arrow_schema().as_ref(),
+        schema.as_ref(),
         layout.metadata().file_metadata().schema_descr(),
         layout.metadata().row_groups(),
         &predicate,
@@ -360,10 +421,11 @@ fn fresh_parquet_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::array::{Int32Array, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::parquet::file::properties::WriterProperties;
+    use datafusion::physical_expr::expressions::InListExpr;
     use std::fs::File;
 
     #[test]
@@ -426,9 +488,95 @@ mod tests {
         let layout = layouts.file_layout(&file)?;
 
         assert_eq!(
-            candidate_row_groups(&source, &file, &layout)?,
+            candidate_row_groups(&source, &file, &layout, None)?,
             vec![false, false, true, false]
         );
         Ok(())
+    }
+
+    #[test]
+    fn parquet_pruning_accepts_view_literals_for_utf8_files() -> Result<()> {
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            file_schema,
+            vec![Arc::new(StringArray::from(vec!["a", "b", "c", "d"]))],
+        )?;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Utf8View,
+            false,
+        )]));
+        let values = ["b", "d"]
+            .into_iter()
+            .map(|value| {
+                Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.into()))))
+                    as Arc<dyn PhysicalExpr>
+            })
+            .collect();
+        let predicate = Arc::new(InListExpr::try_new(
+            Arc::new(Column::new("value", 0)),
+            values,
+            false,
+            schema.as_ref(),
+        )?);
+        let source = ParquetSource::new(schema).with_predicate(predicate);
+        assert_eq!(
+            candidate_groups_for_batch(&source, &batch)?,
+            vec![false, true, false, true]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_pruning_adapts_integer_predicates_to_the_file_type() -> Result<()> {
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            file_schema,
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+        )?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("value", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(2)))),
+        ));
+        let source = ParquetSource::new(schema).with_predicate(predicate);
+        assert_eq!(
+            candidate_groups_for_batch(&source, &batch)?,
+            vec![false, false, true, false]
+        );
+        Ok(())
+    }
+
+    fn candidate_groups_for_batch(
+        source: &ParquetSource,
+        batch: &RecordBatch,
+    ) -> Result<Vec<bool>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("pruning.parquet");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path)?, batch.schema(), Some(properties))?;
+        writer.write(batch)?;
+        writer.close()?;
+        let file =
+            datafusion_datasource::PartitionedFile::from_path(path.to_string_lossy().into_owned())?;
+        let layout = ParquetLayoutCache::default().file_layout(&file)?;
+        candidate_row_groups(source, &file, &layout, None)
     }
 }
