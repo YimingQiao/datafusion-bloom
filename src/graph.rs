@@ -13,6 +13,8 @@ use datafusion::physical_plan::execution_plan::Boundedness;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 
+use petgraph::unionfind::UnionFind;
+
 use crate::collection::BloomCollectionSource;
 use crate::config::BloomConfig;
 
@@ -60,9 +62,10 @@ impl BloomGraph {
             return Ok(None);
         }
 
+        let edges = builder.completed_edges();
         Ok(Some(Self {
             tables: builder.tables,
-            edges: builder.edges,
+            edges,
         }))
     }
 }
@@ -77,7 +80,7 @@ struct GraphBuilder<'a> {
     config: &'a BloomConfig,
     tables: Vec<BloomTable>,
     table_by_path: HashMap<Vec<usize>, TableId>,
-    edges: Vec<BloomEdge>,
+    edges: Vec<Vec<(Origin, Origin)>>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -191,53 +194,22 @@ impl<'a> GraphBuilder<'a> {
 
         // A physical join may contain key pairs from different originating
         // table pairs. Group pairs so composite keys remain composite.
-        let mut grouped: BTreeMap<(TableId, TableId), (Vec<_>, Vec<_>)> = BTreeMap::new();
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for (left_expr, right_expr) in join.on() {
-            let Some(left_origin) = resolve_column(left_expr, &left_lineage) else {
+            let Some(left) = resolve_column(left_expr, &left_lineage) else {
                 continue;
             };
-            let Some(right_origin) = resolve_column(right_expr, &right_lineage) else {
+            let Some(right) = resolve_column(right_expr, &right_lineage) else {
                 continue;
             };
-            if left_origin.table == right_origin.table {
-                continue;
+            if left.table != right.table {
+                grouped
+                    .entry((left.table, right.table))
+                    .or_default()
+                    .push((left, right));
             }
-
-            let left_table = &self.tables[left_origin.table];
-            let right_table = &self.tables[right_origin.table];
-            let left_name = left_table
-                .plan
-                .schema()
-                .field(left_origin.column)
-                .name()
-                .clone();
-            let right_name = right_table
-                .plan
-                .schema()
-                .field(right_origin.column)
-                .name()
-                .clone();
-            let pair = grouped
-                .entry((left_origin.table, right_origin.table))
-                .or_default();
-            pair.0.push(
-                Arc::new(Column::new(&left_name, left_origin.column)) as Arc<dyn PhysicalExpr>
-            );
-            pair.1
-                .push(Arc::new(Column::new(&right_name, right_origin.column))
-                    as Arc<dyn PhysicalExpr>);
         }
-
-        self.edges.extend(
-            grouped
-                .into_iter()
-                .map(|((left, right), (left_keys, right_keys))| BloomEdge {
-                    left,
-                    right,
-                    left_keys,
-                    right_keys,
-                }),
-        );
+        self.edges.extend(grouped.into_values());
 
         let mut output_lineage = match join.join_type() {
             JoinType::LeftSemi => left_lineage,
@@ -259,6 +231,66 @@ impl<'a> GraphBuilder<'a> {
             output_lineage.resize(join.schema().fields().len(), None);
         }
         Ok(output_lineage)
+    }
+
+    /// Recover shared keys implied by equalities on other edges, e.g. the
+    /// site component of a user key when both endpoints join the site table.
+    fn completed_edges(&self) -> Vec<BloomEdge> {
+        let mut offsets = Vec::with_capacity(self.tables.len());
+        let mut width = 0;
+        for table in &self.tables {
+            offsets.push(width);
+            width += table.plan.schema().fields().len();
+        }
+        let index = |o: Origin| offsets[o.table] + o.column;
+        let mut classes = UnionFind::new(width);
+        for &(a, b) in self.edges.iter().flatten() {
+            classes.union(index(a), index(b));
+        }
+
+        // One representative per table and equality class suffices for an
+        // inferred key. Preserve all explicit predicates, including aliases.
+        let mut by_table = vec![BTreeMap::new(); self.tables.len()];
+        for &(a, b) in self.edges.iter().flatten() {
+            let class = classes.find(index(a));
+            for origin in [a, b] {
+                by_table[origin.table].entry(class).or_insert(origin);
+            }
+        }
+        let column = |o: Origin| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(
+                self.tables[o.table].plan.schema().field(o.column).name(),
+                o.column,
+            ))
+        };
+        self.edges
+            .iter()
+            .map(|pairs| {
+                let (a, b) = pairs[0];
+                let inferred = by_table[a.table].iter().filter_map(|(class, left)| {
+                    let right = by_table[b.table].get(class)?;
+                    if pairs
+                        .iter()
+                        .any(|(key, _)| classes.find(index(*key)) == *class)
+                    {
+                        return None;
+                    }
+                    Some((*left, *right))
+                });
+                let (left_keys, right_keys) = pairs
+                    .iter()
+                    .copied()
+                    .chain(inferred)
+                    .map(|(l, r)| (column(l), column(r)))
+                    .unzip();
+                BloomEdge {
+                    left: a.table,
+                    right: b.table,
+                    left_keys,
+                    right_keys,
+                }
+            })
+            .collect()
     }
 
     /// Admit one join-free subtree as a table operator.
@@ -405,4 +437,53 @@ fn is_repeatable_memory_subtree(plan: &Arc<dyn ExecutionPlan>) -> bool {
         return plan.name() == "EmptyExec";
     }
     children.into_iter().all(is_repeatable_memory_subtree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    #[test]
+    fn shared_site_completes_the_existing_user_key() {
+        let config = BloomConfig::default();
+        let mut graph = GraphBuilder::new(&config);
+        for (id, names) in [["site", "unused"], ["site", "user"], ["owner", "site"]]
+            .into_iter()
+            .enumerate()
+        {
+            let schema = Schema::new(
+                names
+                    .map(|name| Field::new(name, DataType::Int32, false))
+                    .to_vec(),
+            );
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(schema)));
+            graph.tables.push(BloomTable {
+                path: vec![id],
+                plan,
+                repeatable: true,
+            });
+        }
+        let col = |table, column| Origin { table, column };
+        graph.edges = vec![
+            vec![(col(0, 0), col(1, 0))],
+            vec![(col(0, 0), col(2, 1))],
+            vec![(col(1, 1), col(2, 0))],
+        ];
+        let edges = graph.completed_edges();
+        assert_eq!(edges.len(), 3);
+        let keys: Vec<_> = edges[2]
+            .left_keys
+            .iter()
+            .zip(&edges[2].right_keys)
+            .map(|(l, r)| {
+                (
+                    l.downcast_ref::<Column>().unwrap().index(),
+                    r.downcast_ref::<Column>().unwrap().index(),
+                )
+            })
+            .collect();
+        assert_eq!(keys, [(1, 0), (0, 1)]);
+    }
 }
